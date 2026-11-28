@@ -45,6 +45,42 @@
                      llvm::APSInt((**lhs).value.getCanonicalValue()),
                      llvm::APSInt((**rhs).value.getCanonicalValue())) == 0;
         };
+        std::function<FailureOr<bool>(const HardwareIdentityEndpoint &,
+                                      const HardwareIdentityEndpoint &,
+                                      unsigned)>
+            equivalentPath = [&](const HardwareIdentityEndpoint &left,
+                                 const HardwareIdentityEndpoint &right,
+                                 unsigned depth) -> FailureOr<bool> {
+          if (same(left, right)) return true;
+          if (depth > 128 || failed(step(module, 4))) return failure();
+          if (!areEquivalentHardwareTypes(left.resolvedType,
+                                          right.resolvedType))
+            return false;
+          auto equalConstant = constantsEqual(left, right);
+          if (failed(equalConstant) || *equalConstant) return equalConstant;
+          Operation *lhs = left.value.getDefiningOp(),
+                    *rhs = right.value.getDefiningOp();
+          if (!lhs || !rhs || lhs->getName() != rhs->getName() ||
+              lhs->getNumOperands() != rhs->getNumOperands() ||
+              !isCombinationalHardwareOperation(lhs) ||
+              !isCombinationalHardwareOperation(rhs) ||
+              semanticAttr(lhs->getAttrDictionary()) !=
+                  semanticAttr(rhs->getAttrDictionary()) ||
+              semanticAttr(lhs->getPropertiesAsAttribute()) !=
+                  semanticAttr(rhs->getPropertiesAsAttribute())) {
+            return false;
+          }
+          for (auto [a, b] : llvm::zip_equal(lhs->getOperands(),
+                                             rhs->getOperands())) {
+            auto leftChild = normal(a, left.scope),
+                 rightChild = normal(b, right.scope);
+            if (failed(leftChild) || failed(rightChild)) return failure();
+            auto equal =
+                equivalentPath(*leftChild, *rightChild, depth + 1);
+            if (failed(equal) || !*equal) return equal;
+          }
+          return true;
+        };
         auto unionMatches = [&](const HardwareIdentityEndpoint &active,
                                 ArrayRef<HardwareIdentityEndpoint> paths) -> LogicalResult {
           SmallVector<HardwareIdentityEndpoint, 0> pending;
@@ -60,7 +96,10 @@
             bool found = false;
             for (auto [ordinal, path] : llvm::enumerate(paths)) {
               if (failed(step(module))) return failure();
-              if (matched[ordinal] || !same(actual, path)) continue;
+              if (matched[ordinal]) continue;
+              auto equal = equivalentPath(actual, path, 0);
+              if (failed(equal)) return failure();
+              if (!*equal) continue;
               matched[ordinal] = true;
               ++matchedCount;
               found = true;
@@ -74,8 +113,7 @@
             if (!joined || joined.getOpcode() != "or")
               return module->emitOpError()
                      << "Memory incoming active union differs from its exact "
-                        "data contributors; unmatched "
-                     << actual.value << "; expected " << paths.size();
+                        "data contributors";
             auto left = normal(joined.getLhs(), actual.scope), right = normal(joined.getRhs(), actual.scope);
             if (failed(left) || failed(right) || failed(pay(2 * sizeof(HardwareIdentityEndpoint)))) return failure();
             pending.push_back(*right); pending.push_back(*left);
@@ -107,7 +145,7 @@
                     candidate.proposal->proposal
                         ->arguments[*candidate.argument],
                     candidate.proposal->scope);
-                auto path = normal(candidate.proposal->proposal->path,
+                auto path = normal(candidate.proposal->proposal->rawPath,
                                    candidate.proposal->scope);
                 if (failed(data) || failed(path))
                   return failure();
@@ -137,14 +175,22 @@
             auto match = expected.end();
             for (auto candidate = expected.begin(); candidate != expected.end(); ++candidate) {
               if (failed(step(module))) return failure();
-              auto path = normal(candidate->proposal->proposal->path, candidate->proposal->scope);
+              auto path = normal(candidate->proposal->proposal->rawPath,
+                                 candidate->proposal->scope);
               if (failed(path)) return failure();
-              if (!same(*path, selection.condition)) continue;
+              auto pathMatches = equivalentPath(*path, selection.condition, 0);
+              if (failed(pathMatches)) return failure();
+              if (!*pathMatches) continue;
               bool dataMatches;
               if (candidate->argument) {
                 auto data = normal(candidate->proposal->proposal->arguments[*candidate->argument], candidate->proposal->scope);
                 if (failed(data)) return failure();
                 dataMatches = same(*data, selection.payload);
+                if (!dataMatches) {
+                  auto equal = constantsEqual(*data, selection.payload);
+                  if (failed(equal)) return failure();
+                  dataMatches = *equal;
+                }
               } else {
                 auto one = literal(selection.payload.value, selection.payload.scope, true);
                 if (failed(one)) return failure();
@@ -197,6 +243,6 @@
                     "proposals for operand "
                  << pin << "; matched " << consumed->size() << ", missing "
                  << expected.size() << "; first missing path "
-                 << expected.front().proposal->proposal->path
+                 << expected.front().proposal->proposal->rawPath
                  << ", occurrence "
                  << expected.front().proposal->proposal->occurrence;

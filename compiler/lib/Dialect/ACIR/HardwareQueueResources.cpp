@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "SourceCheckBudget.h"
 #include "HardwareSourceChecks.h"
+#include "IR/StateDeclarationContracts.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/DenseMap.h"

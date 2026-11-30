@@ -4569,6 +4569,9 @@ TEST_F(SourceLinkStageTest,
   EXPECT_EQ(metrics.proof.status, "complete");
   EXPECT_GT(metrics.proof.work, 0u);
   EXPECT_GT(metrics.proof.details.lookup("source_check_plan_entries"), 0u);
+  EXPECT_GT(metrics.proof.details.lookup("source_replay_payload_roots"), 0u);
+  EXPECT_GT(metrics.proof.details.lookup("source_replay_payload_operations"),
+            0u);
   EXPECT_EQ(metrics.finalVerification.status, "complete");
   EXPECT_GT(metrics.finalVerification.work, 0u);
   EXPECT_GT(metrics.finalVerification.details.lookup(

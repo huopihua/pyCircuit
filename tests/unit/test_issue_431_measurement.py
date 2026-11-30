@@ -81,6 +81,17 @@ def test_runtime_lock_requires_exact_patch_version(monkeypatch):
         module.verify_runtime(lock)
 
 
+def test_rtl_adapter_fails_closed_when_locked_verifier_changes():
+    spec = importlib.util.spec_from_file_location(
+        "measure_issue_431_adapter", ROOT / "tools/measure_issue_431.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises(ValueError, match="ports_contract boundary changed"):
+        module.adapt_rtl_verifier("# changed upstream verifier\n")
+
+
 def test_rtl_closure_requires_compile_and_simulation(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location(
         "measure_issue_431_rtl", ROOT / "tools/measure_issue_431.py"
@@ -93,18 +104,21 @@ def test_rtl_closure_requires_compile_and_simulation(monkeypatch, tmp_path):
     tools.mkdir(parents=True)
     verifier = tools / "verify_machine_rtl.py"
     verifier.write_text(
-        '''        compiler, simulator = shutil.which("iverilog"), shutil.which("vvp")
+        """        compiler, simulator = shutil.which("iverilog"), shutil.which("vvp")
         if not compiler or not simulator:
             raise ValueError("Icarus Verilog and vvp are required")
         binary = output / "machine.vvp"
         run("compile", [compiler, "-g2012", "-s", "tb", "-o", binary, *rtl, *primitives, bench])
 receipt = {"backend": "iverilog"}
-'''
+"""
     )
     (tools / "machine_cases.py").write_text("CASES = ()\n")
+    timing = tmp_path / "timing.bin"
+    timing.write_bytes(b"\0" * 12)
 
-    def fake_run(command, check=False):
-        del check
+    def fake_run(command, **kwargs):
+        assert kwargs["check"] is False
+        assert str(checkout / "src") in kwargs["env"]["PYTHONPATH"]
         destination = Path(command[command.index("--output") + 1])
         destination.mkdir()
         (destination / "verification.json").write_text(
@@ -122,8 +136,14 @@ receipt = {"backend": "iverilog"}
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module, "adapt_rtl_verifier", lambda text: text)
     result = module.run_rtl_closure(
-        checkout, tmp_path / "build", tmp_path / "out", tmp_path / "toolchain", 10
+        checkout,
+        tmp_path / "build",
+        tmp_path / "out",
+        tmp_path / "toolchain",
+        10,
+        timing,
     )
     assert result["status"] == "PASS"
     assert result["backend"] == "verilator"
@@ -131,3 +151,4 @@ receipt = {"backend": "iverilog"}
     assert result["simulation_seconds"] == 0.75
     assert result["simulation_ran"] is True
     assert result["passed_runs"] == 1
+    assert result["timing_config_sha256"] == module.digest(timing)

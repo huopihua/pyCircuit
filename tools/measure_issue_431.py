@@ -232,12 +232,235 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _replace_once(text: str, old: str, new: str, boundary: str) -> str:
+    if text.count(old) != 1:
+        raise ValueError(f"locked RTL verifier {boundary} boundary changed")
+    return text.replace(old, new)
+
+
+def _replace_function(text: str, name: str, successor: str, body: str) -> str:
+    start = text.find(f"def {name}(")
+    end = text.find(f"\n\ndef {successor}(", start)
+    if start < 0 or end < 0:
+        raise ValueError(f"locked RTL verifier {name} boundary changed")
+    return text[:start] + body.rstrip() + text[end:]
+
+
+def adapt_rtl_verifier(text: str) -> str:
+    """Adapt the immutable functional verifier to the locked timed top."""
+    ports_contract = """def ports_contract(path: Path) -> tuple[dict, dict, dict]:
+    ports = json.loads(path.read_text())
+    inputs = {port["name"]: port for port in ports["inputs"]}
+    outputs = {port["name"]: port for port in ports["outputs"]}
+    host = inputs["host"]
+    host_fields = {
+        ".".join(row["path"]): (row["low"], row["width"])
+        for row in host["fields"]
+    }
+    if host_fields != layout(HOST_FIELDS) or host["width"] != sum(
+        width for _, width in HOST_FIELDS
+    ):
+        raise ValueError("published host port disagrees with the documented machine interface")
+    result = outputs["result"]
+    actual = {
+        ".".join(row["path"]): (row["low"], row["width"])
+        for row in result["fields"]
+    }
+    expected = layout(RESULT_FIELDS)
+    prefix = "state." if all("state." + name in actual for name in expected) else ""
+    selected = {name: actual.get(prefix + name) for name in expected}
+    if any(value is None for value in selected.values()) or any(
+        selected[name][1] != width
+        for name, (_, width) in expected.items()
+    ):
+        raise ValueError("published result port disagrees with the documented machine state")
+    offsets = {
+        selected[name][0] - low
+        for name, (low, _) in expected.items()
+    }
+    if len(offsets) != 1:
+        raise ValueError("published result port disagrees with the documented machine state")
+    result["observed_fields"] = selected
+    domains = {
+        name: ports["inputs"][index]["wire"]
+        for name, index in ports["domains"].items()
+    }
+    return host, result, domains
+"""
+    text = _replace_function(text, "ports_contract", "testbench", ports_contract)
+    for old, new, boundary in (
+        (
+            '(result["wire"], 759),',
+            '(result["wire"], result["width"]),',
+            "result width",
+        ),
+        (
+            "for name, (low, width) in layout(RESULT_FIELDS).items():",
+            'for name, (low, width) in result["observed_fields"].items():',
+            "result fields",
+        ),
+        ("logic [758:0] sampled;", "logic [@RESULT_HIGH@:0] sampled;", "sampled width"),
+        (
+            '        "RESULT": result["wire"],\n',
+            '        "RESULT": result["wire"],\n'
+            '        "RESULT_HIGH": str(result["width"] - 1),\n',
+            "result template",
+        ),
+        (
+            "    if(!stall_started && observed_pc==stall_pc && observed_stage==5 && observed_offset==8)\n",
+            "    if(!stall_started && observed_pc==stall_pc && observed_stage==5 &&\n"
+            "       observed_selected_node==33 && observed_offset==8)\n",
+            "stall target",
+        ),
+    ):
+        text = _replace_once(text, old, new, boundary)
+
+    timing_loader = '''def timing_loads(path: Path) -> list[str]:
+    """Translate timed-runner records into ordinary host kind-6 writes."""
+    encoded = path.read_bytes()
+    if not encoded or len(encoded) % 12:
+        raise ValueError("invalid timed configuration records")
+    return [
+        pack_host(
+            kind=6,
+            address=int.from_bytes(encoded[offset : offset + 4], "little"),
+            data=int.from_bytes(encoded[offset + 4 : offset + 12], "little"),
+        )
+        for offset in range(0, len(encoded), 12)
+    ]
+
+
+'''
+    text = _replace_once(
+        text,
+        "def inputs_for(case, directory: Path) -> dict[str, str]:\n",
+        timing_loader
+        + "def inputs_for(case, directory: Path, timing: list[str]) -> dict[str, str]:\n",
+        "timing loader",
+    )
+    text = _replace_once(
+        text,
+        "    loads, queries = [], []\n",
+        "    loads, queries = list(timing), []\n",
+        "load prefix",
+    )
+    text = _replace_once(
+        text,
+        '    parser.add_argument("--max-cycles", type=int, default=10000)\n',
+        '    parser.add_argument("--max-cycles", type=int, default=10000)\n'
+        '    parser.add_argument("--timing-config", type=Path, required=True)\n',
+        "timing argument",
+    )
+    text = _replace_once(
+        text,
+        '        if "wse_machine.machine.WseMachine" not in metadata["entry"]["definition"]:\n',
+        "        expected_entry = (\n"
+        '            "wse_machine.timed_machine.TimedWseMachine"\n'
+        '            if build_receipt["model"] == "timed"\n'
+        '            else "wse_machine.machine.WseMachine"\n'
+        "        )\n"
+        '        if expected_entry not in metadata["entry"]["definition"]:\n',
+        "timed entry",
+    )
+    old_backend = """        compiler, simulator = shutil.which("iverilog"), shutil.which("vvp")
+        if not compiler or not simulator:
+            raise ValueError("Icarus Verilog and vvp are required")
+        binary = output / "machine.vvp"
+        run("compile", [compiler, "-g2012", "-s", "tb", "-o", binary, *rtl, *primitives, bench])
+"""
+    new_backend = """        compiler = shutil.which("verilator")
+        if not compiler:
+            raise ValueError("Verilator is required for the large WSE RTL closure")
+        directory = output / "verilator"
+        binary = directory / "Vtb"
+        run("compile", [compiler, "--binary", "--timing", "-Wno-fatal",
+                        "--top-module", "tb", "--Mdir", directory,
+                        "-j", "2", "-DPYCIRCUIT_FAST_SIM",
+                        *rtl, *primitives, bench])
+"""
+    text = _replace_once(text, old_backend, new_backend, "backend")
+    text = _replace_once(
+        text,
+        "        selected = cases()\n",
+        "        timing = timing_loads(args.timing_config.resolve())\n"
+        '        receipt["timing_config"] = {\n'
+        '            "path": str(args.timing_config.resolve()),\n'
+        '            "sha256": digest(args.timing_config.resolve()),\n'
+        '            "records": len(timing),\n'
+        "        }\n"
+        "        selected = cases()\n",
+        "timing publication",
+    )
+    text = _replace_once(
+        text,
+        "            input_hashes = inputs_for(case, directory)\n",
+        "            input_hashes = inputs_for(case, directory, timing)\n",
+        "case timing",
+    )
+    text = _replace_once(
+        text,
+        '            "host-kind6": pack_host(kind=6),\n',
+        '            "host-kind6-unmapped": pack_host(kind=6, address=1280),\n',
+        "kind-6 probe",
+    )
+    text = _replace_once(
+        text,
+        '            load_file.write_text(pack_host(kind=1, data=0xCCCCCCCCCCCCCCCC) + "\\n")\n',
+        "            load_file.write_text(\n"
+        '                "\\n".join([*timing, pack_host(kind=1, data=0xCCCCCCCCCCCCCCCC)])\n'
+        '                + "\\n"\n'
+        "            )\n",
+        "probe timing",
+    )
+    text = _replace_once(
+        text,
+        "                simulator,\n                binary,\n",
+        "                binary,\n",
+        "case invocation",
+    )
+    text = _replace_once(
+        text,
+        "                    simulator,\n                    binary,\n",
+        "                    binary,\n",
+        "probe invocation",
+    )
+    return _replace_once(
+        text,
+        '"backend": "iverilog"',
+        '"backend": "verilator"',
+        "backend publication",
+    )
+
+
+def materialize_timing_config(checkout: Path, output: Path) -> None:
+    profile = checkout / "models/machine/timing_profile.json"
+    source = checkout / "src"
+    command = """from pathlib import Path
+from wse_model.programs.timing import encode_config, load_timing_profile
+profile, output = map(Path, __import__("sys").argv[1:])
+output.write_bytes(encode_config(load_timing_profile(profile)))
+"""
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [str(source), environment.get("PYTHONPATH", "")]
+    )
+    subprocess.run(
+        [sys.executable, "-c", command, str(profile), str(output)],
+        cwd=checkout,
+        env=environment,
+        check=True,
+    )
+    if not output.is_file() or output.stat().st_size == 0 or output.stat().st_size % 12:
+        raise ValueError("locked WSE produced invalid timing configuration records")
+
+
 def run_rtl_closure(
     checkout: Path,
     build: Path,
     output: Path,
     toolchain: Path,
     timeout: int,
+    timing_config: Path,
 ) -> dict:
     """Compile and execute the locked WSE RTL with the large-design backend."""
     script = checkout / "tools/verify_machine_rtl.py"
@@ -248,31 +471,7 @@ def run_rtl_closure(
     for source in (script, script.with_name("machine_cases.py")):
         shutil.copy2(source, verifier / source.name)
     path = verifier / "verify_machine_rtl.py"
-    text = path.read_text()
-    old = '''        compiler, simulator = shutil.which("iverilog"), shutil.which("vvp")
-        if not compiler or not simulator:
-            raise ValueError("Icarus Verilog and vvp are required")
-        binary = output / "machine.vvp"
-        run("compile", [compiler, "-g2012", "-s", "tb", "-o", binary, *rtl, *primitives, bench])
-'''
-    new = '''        compiler = shutil.which("verilator")
-        if not compiler:
-            raise ValueError("Verilator is required for the large WSE RTL closure")
-        directory = output / "verilator"
-        binary = directory / "Vtb"
-        run("compile", [compiler, "--binary", "--timing", "-Wno-fatal",
-                        "--top-module", "tb", "--Mdir", directory,
-                        "-j", "2", "-DPYCIRCUIT_FAST_SIM",
-                        *rtl, *primitives, bench])
-        simulator = binary
-'''
-    if text.count(old) != 1:
-        raise ValueError("locked RTL verifier backend boundary changed")
-    path.write_text(
-        text.replace(old, new).replace(
-            '"backend": "iverilog"', '"backend": "verilator"'
-        )
-    )
+    path.write_text(adapt_rtl_verifier(path.read_text()))
     destination = output / "rtl-closure"
     command = [
         sys.executable,
@@ -285,9 +484,15 @@ def run_rtl_closure(
         str(destination),
         "--timeout",
         str(timeout),
+        "--timing-config",
+        str(timing_config),
     ]
     started = time.monotonic()
-    result = subprocess.run(command, check=False)
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [str(checkout / "src"), environment.get("PYTHONPATH", "")]
+    )
+    result = subprocess.run(command, env=environment, check=False)
     elapsed = time.monotonic() - started
     verification = destination / "verification.json"
     payload = json.loads(verification.read_text()) if verification.is_file() else {}
@@ -322,6 +527,7 @@ def run_rtl_closure(
             str(verification.relative_to(output)) if verification.is_file() else None
         ),
         "receipt_sha256": digest(verification) if verification.is_file() else None,
+        "timing_config_sha256": digest(timing_config),
     }
 
 
@@ -468,8 +674,15 @@ def run(
         )
     receipt["stage_reports"] = stage_reports
     if returncode == 0 and rtl_closure:
+        timing_config = output / "timing.bin"
+        materialize_timing_config(design, timing_config)
         receipt["rtl_closure"] = run_rtl_closure(
-            design, output / "build", output, toolchain, timeout
+            design,
+            output / "build",
+            output,
+            toolchain,
+            timeout,
+            timing_config,
         )
         if receipt["rtl_closure"]["status"] != "PASS":
             returncode = 1

@@ -3,9 +3,11 @@
   };
   FailureOr<std::optional<MemorySelection>> memorySelection(
       const HardwareIdentityEndpoint &selected, bool locatorOnly = false) {
+    if (metrics) ++metrics->memorySelectionCalls;
     auto leaf = selected;
     SmallVector<Attribute, 0> path;
     for (unsigned depth = 0; depth <= 128; ++depth) {
+      if (metrics) ++metrics->memorySelectionSteps;
       if (failed(step(module))) return failure();
       // Nominal and Table pin selections are compacted as one ValueMerge at
       // the aggregate root.  Incoming-route discovery needs the root path/data
@@ -103,15 +105,28 @@
   }
   FailureOr<bool> memoryIdle(const HardwareIdentityEndpoint &endpoint,
                              unsigned depth = 0) {
+    uint64_t workBefore = budget.currentWorkUnits();
+    if (metrics) ++metrics->memoryIdleCalls;
+    llvm::scope_exit recordIdleWork([&] {
+      if (metrics && depth == 0)
+        metrics->memoryIdleWork += budget.currentWorkUnits() - workBefore;
+    });
     if (depth > 128 || failed(step(module))) return failure();
-    if (isa<BitsType>(endpoint.resolvedType)) return literal(endpoint.value, endpoint.scope, false);
+    if (isa<BitsType>(endpoint.resolvedType)) {
+      if (metrics) ++metrics->memoryIdleLeafVisits;
+      auto known = literal(endpoint);
+      if (failed(known)) return failure();
+      return *known && !**known;
+    }
     if (auto enumeration = endpoint.value.getDefiningOp<EnumCreateOp>()) {
+      if (metrics) ++metrics->memoryIdleLeafVisits;
       auto bound = scopeBindings(endpoint.scope);
       if (failed(bound)) return failure();
       return succeeded(analysis.verifyResolvedOperation(enumeration, *bound));
     }
     auto *operation = endpoint.value.getDefiningOp();
     if (!isa_and_nonnull<StructCreateOp, TableCreateOp, TableSplatOp>(operation)) return false;
+    if (metrics) ++metrics->memoryIdleAggregateNodes;
     auto bound = scopeBindings(endpoint.scope);
     if (failed(bound) || failed(analysis.verifyResolvedOperation(operation, *bound))) return failure();
     for (Value operand : operation->getOperands()) {

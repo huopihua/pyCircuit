@@ -4928,9 +4928,10 @@ class OriginalSourceProof {
 public:
   OriginalSourceProof(const PreparedTransactionLowering &prepared,
                       const MaterializedTransactionLowering &candidate,
-                      SourceCheckBudget &budget)
+                      SourceCheckBudget &budget,
+                      acir::metrics::CompilerPhaseMetrics *metrics = nullptr)
       : prepared(prepared), candidate(candidate), budget(budget),
-        hardware(prepared.original) {}
+        hardware(prepared.original), metrics(metrics) {}
 
   LogicalResult run() {
     auto staged = *candidate.module;
@@ -5139,6 +5140,12 @@ public:
       SourceCheckBudget::LocalScope transactionBudget(budget);
       if (failed(transactionProof(transaction, candidate.transactions[index])))
         return failure();
+    }
+    if (metrics) {
+      metrics->details["source_replay_payload_roots"] +=
+          sourceReplayPayloadRoots;
+      metrics->details["source_replay_payload_operations"] +=
+          sourceReplayPayloadOperations;
     }
     // Package declarations other than module bodies retain their entire shape.
     for (Operation &op :
@@ -6145,11 +6152,20 @@ private:
     return success();
   }
 
+  struct PayloadReplay {
+    SourceReplayValues &values;
+    ac::LexicalInstanceId anchor;
+    ac::InvocationFrameId frame;
+    ac::TransactionPoint point;
+    Operation *root;
+  };
+
   /// Names, properties, all attributes, result ordinals, operands and complete
   /// nested block/region shape are compared. A map is only an object locator.
   LogicalResult exactClone(Operation *source, Operation *target,
                            IRMapping &authenticated, const IRMapping &locators,
-                           const ac::HardwareBindings *logical = nullptr) {
+                           const ac::HardwareBindings *logical = nullptr,
+                           PayloadReplay *replay = nullptr) {
     if (logical && logical->integers.empty() && logical->types.empty())
       logical = nullptr;
     auto expectedAttrs =
@@ -6187,6 +6203,30 @@ private:
         !clones.insert(target).second)
       return reject(
           "actual clone opcode/attributes/properties/type/identity differs");
+    if (replay) {
+      ++sourceReplayPayloadOperations;
+      if (isa<ac::SourceExpectOp, ac::SourceObserveOp>(source))
+        return source->emitOpError()
+               << "transaction body checks/observations require sampled "
+                  "effect lowering";
+      if (!ac::detail::isCombinationalHardwareOperation(source) &&
+          !(source != replay->root && isa<ac::YieldOp>(source)))
+        return source->emitOpError()
+               << "transaction source proof requires closed pure payload "
+                  "operations";
+      for (Value operand : source->getOperands()) {
+        auto id = replay->values.find(operand, replay->anchor, replay->frame);
+        if (failed(id) ||
+            failed(replay->values.requireAvailable(*id, replay->point)))
+          return failure();
+      }
+      for (Value result : source->getResults()) {
+        auto id = replay->values.find(result, replay->anchor, replay->frame);
+        if (failed(id) ||
+            failed(replay->values.assignValidity(*id, replay->point)))
+          return failure();
+      }
+    }
     for (auto [original, actual] :
          llvm::zip(source->getOperands(), target->getOperands())) {
       auto expected = authenticated.lookupOrNull(original);
@@ -6225,13 +6265,20 @@ private:
                                                  targetBlock.getArguments())) {
           if (locators.lookupOrNull(original) != actual)
             return reject("clone nested block argument ordinal differs");
+          if (replay) {
+            auto id =
+                replay->values.find(original, replay->anchor, replay->frame);
+            if (failed(id) ||
+                failed(replay->values.assignValidity(*id, replay->point)))
+              return failure();
+          }
           authenticated.map(original, actual);
         }
         for (auto [original, actual] : llvm::zip(sourceBlock.getOperations(),
                                                  targetBlock.getOperations())) {
           if (locators.lookupOrNull(&original) != &actual ||
               failed(exactClone(&original, &actual, authenticated, locators,
-                                logical)))
+                                logical, replay)))
             return failure();
         }
       }
@@ -8344,54 +8391,18 @@ private:
               actual->getBlock() != &rule.getBody().front() ||
               (last && !last->isBeforeInBlock(actual)))
             return reject("original invocation clone parent/order differs");
-          SmallVector<Operation *, 0> originalPayload;
-          if (!prepayAppend(budget, &op, originalPayload))
-            return failure();
-          originalPayload.push_back(&op);
-          while (!originalPayload.empty()) {
-            auto *nested = originalPayload.pop_back_val();
-            if (!charge(budget, nested,
-                        3 + nested->getNumOperands() + nested->getNumResults()))
-              return failure();
-            // Validate the closed payload during the independent SSA replay,
-            // without a second traversal of the same original regions.
-            if (isa<ac::SourceExpectOp, ac::SourceObserveOp>(nested))
-              return nested->emitOpError()
-                     << "transaction body checks/observations require sampled "
-                        "effect lowering";
-            if (!ac::detail::isCombinationalHardwareOperation(nested) &&
-                !(nested != &op && isa<ac::YieldOp>(nested)))
-              return nested->emitOpError()
-                     << "transaction source proof requires closed pure payload "
-                        "operations";
-            for (Value operand : nested->getOperands()) {
-              auto id = replay.find(operand, plan.frames[frame].anchor, frame);
-              if (failed(id) || failed(replay.requireAvailable(*id, point())))
-                return failure();
-            }
-            for (Value value : nested->getResults()) {
-              auto id = replay.find(value, plan.frames[frame].anchor, frame);
-              if (failed(id) || failed(replay.assignValidity(*id, point())))
-                return failure();
-            }
-            for (Region &region : llvm::reverse(nested->getRegions()))
-              for (Block &block : llvm::reverse(region)) {
-                for (BlockArgument argument : block.getArguments()) {
-                  auto id =
-                      replay.find(argument, plan.frames[frame].anchor, frame);
-                  if (failed(id) || failed(replay.assignValidity(*id, point())))
-                    return failure();
-                }
-                for (Operation &child : llvm::reverse(block)) {
-                  if (!prepayAppend(budget, nested, originalPayload))
-                    return failure();
-                  originalPayload.push_back(&child);
-                }
-              }
-          }
+          ++sourceReplayPayloadRoots;
+          // Authenticate the immutable clone shape and the occurrence-local
+          // SSA availability in one recursive pass. Source ACIR remains the
+          // authority and every occurrence still derives an independent proof
+          // verdict; only the duplicate walk of this same payload subtree is
+          // removed.
+          PayloadReplay payloadReplay{replay, plan.frames[frame].anchor, frame,
+                                      point(), &op};
           if (failed(exactClone(
                   &op, actual, authenticated[frame], record.frames[frame],
-                  &plan.instances[plan.frames[frame].anchor].logicalBindings)))
+                  &plan.instances[plan.frames[frame].anchor].logicalBindings,
+                  &payloadReplay)))
             return failure();
           last = actual;
         }
@@ -9617,6 +9628,9 @@ private:
   const MaterializedTransactionLowering &candidate;
   SourceCheckBudget &budget;
   ac::HardwareAnalysis hardware;
+  acir::metrics::CompilerPhaseMetrics *metrics;
+  uint64_t sourceReplayPayloadRoots = 0;
+  uint64_t sourceReplayPayloadOperations = 0;
   ac::SourceReceiverProofContext receiverProof;
   BranchTypeAdmissionCache branchTypes;
   CandidateTerminalIndex candidateChecks;
@@ -9722,7 +9736,7 @@ LogicalResult verifyTransactionMaterialization(
       return failure();
   }
   if (!candidate.module ||
-      failed(OriginalSourceProof(prepared, candidate, budget).run()))
+      failed(OriginalSourceProof(prepared, candidate, budget, metrics).run()))
     return failure();
   // Standalone legality supplements, never replaces, original-source proof.
   return ac::verifyRoutedPackage(*candidate.module, {}, metrics);

@@ -153,6 +153,7 @@ public:
   }
   void setPhase(llvm::StringRef name) { phase = name; }
   uint64_t usedWorkUnits() const { return std::max(peak, persistent); }
+  uint64_t currentWorkUnits() const { return used; }
   void setMetrics(acir::metrics::CompilerPhaseMetrics *value,
                   const uint64_t *excludedWork = nullptr) {
     metrics = value;

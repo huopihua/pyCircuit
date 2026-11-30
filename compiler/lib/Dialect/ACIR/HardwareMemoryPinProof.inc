@@ -7,31 +7,22 @@
             -> FailureOr<std::optional<KnownConstant>> {
           if (failed(step(module)))
             return failure();
-          auto bindings = scopeBindings(endpoint.scope);
-          if (failed(bindings))
-            return failure();
           if (!isa<BitsType>(endpoint.resolvedType))
             return std::optional<KnownConstant>();
-          auto constant = endpoint.value.getDefiningOp<BitsConstantOp>();
-          if (!constant)
+          auto fact = memoryBitsFact(endpoint);
+          if (failed(fact)) return failure();
+          if (!*fact || !(**fact).constant)
             return std::optional<KnownConstant>();
-          auto width = analysis.getPackedWidth(endpoint.resolvedType, *bindings,
-                                               constant);
-          auto evaluated =
-              analysis.evaluateStatic(constant.getValue(), *bindings, constant);
-          if (failed(width) || failed(evaluated))
-            return failure();
-          auto integer = dyn_cast<MathIntAttr>(*evaluated);
-          if (!integer)
-            return std::optional<KnownConstant>();
+          auto integer = *(**fact).constant;
+          uint64_t width = (**fact).width;
           if (failed(step(module, SourceCheckBudget::add(
                                       integer.getCanonicalValue().size(),
-                                      *width / 64 + 1))))
+                                      width / 64 + 1))))
             return failure();
           llvm::APSInt number(integer.getCanonicalValue());
-          if (number.isNegative() || number.getActiveBits() > *width)
+          if (number.isNegative() || number.getActiveBits() > width)
             return std::optional<KnownConstant>();
-          return std::optional<KnownConstant>(KnownConstant{*width, integer});
+          return std::optional<KnownConstant>(KnownConstant{width, integer});
         };
         auto constantsEqual = [&](const HardwareIdentityEndpoint &left,
                                   const HardwareIdentityEndpoint &right)
@@ -51,6 +42,7 @@
             equivalentPath = [&](const HardwareIdentityEndpoint &left,
                                  const HardwareIdentityEndpoint &right,
                                  unsigned depth) -> FailureOr<bool> {
+          if (metrics) ++metrics->memoryPathComparisons;
           if (same(left, right)) return true;
           if (depth > 128 || failed(step(module, 4))) return failure();
           if (!areEquivalentHardwareTypes(left.resolvedType,
@@ -106,9 +98,9 @@
               break;
             }
             if (found) continue;
-            auto zero = literal(actual.value, actual.scope, false);
+            auto zero = literal(actual);
             if (failed(zero)) return failure();
-            if (*zero) continue;
+            if (*zero && !**zero) continue;
             auto joined = actual.value.getDefiningOp<BitsBinaryOp>();
             if (!joined || joined.getOpcode() != "or")
               return module->emitOpError()
@@ -127,6 +119,7 @@
           if (depth > 128 || failed(step(module))) return failure();
           SmallVector<Paths, 0> pieces;
           for (;;) {
+            if (metrics) ++metrics->memoryPinSelectionNodes;
             auto selected = memorySelection(actual);
             if (failed(selected)) return failure();
             if (!*selected) {
@@ -145,7 +138,7 @@
                     candidate.proposal->proposal
                         ->arguments[*candidate.argument],
                     candidate.proposal->scope);
-                auto path = normal(candidate.proposal->proposal->rawPath,
+                auto path = normal(candidate.proposal->proposal->path,
                                    candidate.proposal->scope);
                 if (failed(data) || failed(path))
                   return failure();
@@ -175,7 +168,7 @@
             auto match = expected.end();
             for (auto candidate = expected.begin(); candidate != expected.end(); ++candidate) {
               if (failed(step(module))) return failure();
-              auto path = normal(candidate->proposal->proposal->rawPath,
+              auto path = normal(candidate->proposal->proposal->path,
                                  candidate->proposal->scope);
               if (failed(path)) return failure();
               auto pathMatches = equivalentPath(*path, selection.condition, 0);
@@ -243,6 +236,6 @@
                     "proposals for operand "
                  << pin << "; matched " << consumed->size() << ", missing "
                  << expected.size() << "; first missing path "
-                 << expected.front().proposal->proposal->rawPath
+                 << expected.front().proposal->proposal->path
                  << ", occurrence "
                  << expected.front().proposal->proposal->occurrence;

@@ -3,22 +3,37 @@
     using GrantCore = HardwareGrantProof;
     using GrantNode = GrantCore::Node;
     SmallVector<HardwareIdentityEndpoint, 0> grantNodes;
+    llvm::DenseMap<Value, SmallVector<GrantNode, 0>> grantNodeIndex;
     auto grantBind = [&](const HardwareIdentityEndpoint &endpoint) -> FailureOr<GrantNode> {
-      for (auto [ordinal, prior] : llvm::enumerate(grantNodes)) {
+      auto found = grantNodeIndex.find(endpoint.value);
+      if (failed(step(module))) return failure();
+      if (found != grantNodeIndex.end())
+        for (GrantNode ordinal : found->second) {
         if (failed(step(module))) return failure();
-        if (same(prior, endpoint)) return ordinal;
-      }
-      if (failed(pay(sizeof(HardwareIdentityEndpoint) + endpoint.scope.path.size() * sizeof(InstanceOp)))) return failure();
-      GrantNode id = grantNodes.size(); grantNodes.push_back(endpoint); return id;
+        if (same(grantNodes[ordinal], endpoint)) return ordinal;
+        }
+      if (failed(pay(sizeof(HardwareIdentityEndpoint) +
+                     endpoint.scope.path.size() * sizeof(InstanceOp) +
+                     sizeof(GrantNode) +
+                     (found == grantNodeIndex.end()
+                          ? sizeof(Value) + 64
+                          : 0))))
+        return failure();
+      GrantNode id = grantNodes.size();
+      grantNodes.push_back(endpoint);
+      if (found == grantNodeIndex.end())
+        found = grantNodeIndex.try_emplace(endpoint.value).first;
+      found->second.push_back(id);
+      return id;
     };
     auto grantInspect = [&](GrantNode id) -> FailureOr<GrantCore::NodeView> {
       if (id >= grantNodes.size() || failed(step(module))) return failure();
       // Operand interning may reallocate grantNodes.
       auto endpoint = grantNodes[id];
-      auto bound = scopeBindings(endpoint.scope);
-      if (failed(bound)) return failure();
       GrantCore::NodeView view;
       if (!isa<BitsType>(endpoint.resolvedType)) return view;
+      auto bound = scopeBindings(endpoint.scope);
+      if (failed(bound)) return failure();
       auto width = analysis.getPackedWidth(endpoint.resolvedType, *bound, module);
       if (failed(width)) return failure();
       view.width = *width;

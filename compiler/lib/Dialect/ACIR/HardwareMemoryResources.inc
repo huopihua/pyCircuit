@@ -69,6 +69,26 @@
 #include "HardwareMemoryClosureProof.inc"
 #include "HardwareMemoryIncomingProof.inc"
   LogicalResult memoryWiring() {
+    bool previousExpressionMeasurement = measureMemoryExpressions;
+    measureMemoryExpressions = true;
+    llvm::scope_exit restoreExpressionMeasurement(
+        [&] { measureMemoryExpressions = previousExpressionMeasurement; });
+    uint64_t phaseStart = budget.currentWorkUnits();
+    uint64_t *phaseCounter = nullptr;
+    auto recordPhase = [&] {
+      if (!metrics || !phaseCounter) return;
+      uint64_t now = budget.currentWorkUnits();
+      *phaseCounter += now - phaseStart;
+      phaseStart = now;
+    };
+    auto enterPhase = [&](StringRef name, uint64_t *counter) {
+      recordPhase();
+      budget.setPhase(name);
+      phaseCounter = counter;
+    };
+    llvm::scope_exit reportPhase([&] { recordPhase(); });
+    enterPhase("queue memory closure facts",
+               metrics ? &metrics->memoryClosureWork : nullptr);
     auto closure = memoryClosureFacts(module, bindings);
     if (failed(closure)) return failure();
     if (!closure->effect) return success();
@@ -81,6 +101,8 @@
     };
     SmallVector<Proposal, 0> proposals;
     SmallVector<ModuleOp, 0> active;
+    enterPhase("queue memory proposal collection",
+               metrics ? &metrics->memoryProposalCollectionWork : nullptr);
     std::function<LogicalResult(ModuleOp, const HardwareBindings &, HardwareIdentityScope)> collect =
         [&](ModuleOp definition, const HardwareBindings &bound, HardwareIdentityScope at) -> LogicalResult {
       if (active.size() >= 128 || llvm::is_contained(active, definition))
@@ -135,32 +157,77 @@
       active.pop_back(); return success();
     };
     if (failed(collect(module, bindings, scope))) return failure();
+    if (metrics) metrics->memoryProposals += proposals.size();
+    enterPhase("queue memory grant facts",
+               metrics ? &metrics->memoryGrantFactsWork : nullptr);
 #include "HardwareMemoryGrantProof.inc"
+    enterPhase("queue memory read coverage",
+               metrics ? &metrics->memoryReadCoverageWork : nullptr);
 #include "HardwareMemoryReadCoverage.inc"
+    // Freeze the physical-memory membership once for this exact
+    // definition/binding proof. Consumers still prove every conflict and pin
+    // independently; the index only prevents each consumer from rediscovering
+    struct MemoryProposalGroup {
+      size_t representative;
+      SmallVector<size_t, 0> ordinals;
+    };
+    enterPhase("queue memory proposal index",
+               metrics ? &metrics->memoryProposalIndexWork : nullptr);
+    SmallVector<MemoryProposalGroup, 0> proposalGroups;
+    for (auto [ordinal, proposal] : llvm::enumerate(proposals)) {
+      MemoryProposalGroup *selected = nullptr;
+      for (auto &group : proposalGroups) {
+        if (failed(step(module))) return failure();
+        if (same(proposals[group.representative].identity,
+                 proposal.identity)) {
+          selected = &group;
+          break;
+        }
+      }
+      if (!selected) {
+        if (failed(pay(sizeof(MemoryProposalGroup)))) return failure();
+        proposalGroups.push_back({ordinal, {}});
+        selected = &proposalGroups.back();
+      }
+      if (failed(pay(sizeof(size_t)))) return failure();
+      selected->ordinals.push_back(ordinal);
+    }
+    if (metrics) metrics->memoryProposalGroups += proposalGroups.size();
     // Port identity is physical allocation + direction/port. Source order does
     // not manufacture additional ports, including across distinct Rules.
-    for (size_t i = 0; i < proposals.size(); ++i) {
-      auto &left = proposals[i];
-      for (auto &right : MutableArrayRef(proposals).drop_front(i + 1)) {
-        if (failed(step(module))) return failure();
-        bool leftWrite = left.proposal->kind.getValue() == "write";
-        bool rightWrite = right.proposal->kind.getValue() == "write";
-        if (!same(left.identity, right.identity) || leftWrite != rightWrite ||
-            (!leftWrite && left.proposal->port != right.proposal->port)) continue;
-        if (left.proposal->kind.getValue() == "read" && right.proposal->kind.getValue() == "read") {
-          auto equalAddress = sameAddress(left, right);
-          if (failed(equalAddress)) return failure();
-          if (*equalAddress) continue;
+    enterPhase("queue memory conflict proof",
+               metrics ? &metrics->memoryConflictProofWork : nullptr);
+    for (const auto &group : proposalGroups) {
+      for (size_t i = 0; i < group.ordinals.size(); ++i) {
+        auto &left = proposals[group.ordinals[i]];
+        for (size_t j = i + 1; j < group.ordinals.size(); ++j) {
+          auto &right = proposals[group.ordinals[j]];
+          if (failed(step(module))) return failure();
+          bool leftWrite = left.proposal->kind.getValue() == "write";
+          bool rightWrite = right.proposal->kind.getValue() == "write";
+          if (leftWrite != rightWrite ||
+              (!leftWrite && left.proposal->port != right.proposal->port))
+            continue;
+          if (left.proposal->kind.getValue() == "read" &&
+              right.proposal->kind.getValue() == "read") {
+            auto equalAddress = sameAddress(left, right);
+            if (failed(equalAddress)) return failure();
+            if (*equalAddress) continue;
+          }
+          auto a = grantValue(left.proposal->rawPath, left.scope),
+               b = grantValue(right.proposal->rawPath, right.scope);
+          if (failed(a) || failed(b)) return failure();
+          auto separated = grantProof.disjoint(*a, *b);
+          if (failed(separated)) return failure();
+          if (!*separated)
+            return module->emitOpError()
+                   << "Memory port conflict: potentially simultaneous "
+                      "actual-instance proposals";
         }
-        auto a = grantValue(left.proposal->rawPath, left.scope),
-             b = grantValue(right.proposal->rawPath, right.scope);
-        if (failed(a) || failed(b)) return failure();
-        auto separated = grantProof.disjoint(*a, *b);
-        if (failed(separated)) return failure();
-        bool disjoint = *separated;
-        if (!disjoint) return module->emitOpError() << "Memory port conflict: potentially simultaneous actual-instance proposals";
       }
     }
+    enterPhase("queue memory pin proof",
+               metrics ? &metrics->memoryPinProofWork : nullptr);
     auto abstractInputs = memoryIncomingCount();
     auto rootPorts = getModulePortLayout(module);
     if (failed(abstractInputs) || failed(rootPorts)) return failure();
@@ -171,21 +238,16 @@
     // Reconstruct every driven functional pin. Normalization follows private
     // Module inputs through actual instances, so ancestor proposals and child
     // local proposals meet at the same physical pin without a routing locator.
-    for (size_t owner = 0; owner < proposals.size(); ++owner) {
-      auto &representative = proposals[owner];
-      bool seen = false;
-      for (size_t previous = 0; previous < owner; ++previous) {
-        if (failed(step(module))) return failure();
-        seen |= same(proposals[previous].identity, representative.identity);
-      }
-      if (seen) continue;
+    for (const auto &group : proposalGroups) {
+      auto &representative = proposals[group.representative];
       const auto &layout = representative.target.layout;
       for (unsigned pin = 2; pin < layout.allocation->getNumOperands(); ++pin) {
+        if (metrics) ++metrics->memoryPinsStarted;
         struct Contribution { const Proposal *proposal; std::optional<unsigned> argument; };
         SmallVector<Contribution, 0> expected;
-        for (auto [proposalOrdinal, entry] : llvm::enumerate(proposals)) {
+        for (size_t proposalOrdinal : group.ordinals) {
           if (failed(step(module))) return failure();
-          if (!same(entry.identity, representative.identity)) continue;
+          auto &entry = proposals[proposalOrdinal];
           auto kind = entry.proposal->kind.getValue();
           if (kind == "read" && coveredReads[proposalOrdinal]) continue;
           std::optional<unsigned> argument;
@@ -199,6 +261,7 @@
             if (pin == layout.readAddressOperands[entry.proposal->port]) { contributes = true; argument = 0; }
           }
           if (contributes) {
+            if (metrics) ++metrics->memoryPinContributions;
             if (failed(pay(sizeof(Contribution)))) return failure();
             expected.push_back({&entry, argument});
           }

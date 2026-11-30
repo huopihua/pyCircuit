@@ -198,7 +198,7 @@ public:
     if (failed(verifySourceCheckDependencies(analysis, scopes, budget)))
       return failure();
     budget.setPhase("queue resource wiring");
-    if (failed(verifyQueueResourceWiring(analysis, scopes, budget)))
+    if (failed(verifyQueueResourceWiring(analysis, scopes, budget, metrics)))
       return failure();
     budget.setPhase("transaction wiring");
     if (failed(verifyTransactionWiring(analysis, scopes, transactionRoots,
@@ -2076,6 +2076,62 @@ void publishSourceCheckMetrics(const SourceCheckBuildMetrics &source,
   target.details["sampled_rule_parses"] += source.sampledRuleParses;
   target.details["sampled_admission_proofs"] +=
       source.sampledAdmissionProofs;
+  target.details["memory_proposals"] += source.memoryProposals;
+  target.details["memory_proposal_groups"] += source.memoryProposalGroups;
+  target.details["memory_pins_started"] += source.memoryPinsStarted;
+  target.details["memory_pin_contributions"] +=
+      source.memoryPinContributions;
+  target.details["memory_selection_calls"] += source.memorySelectionCalls;
+  target.details["memory_selection_steps"] += source.memorySelectionSteps;
+  target.details["memory_pin_selection_nodes"] +=
+      source.memoryPinSelectionNodes;
+  target.details["memory_path_comparisons"] +=
+      source.memoryPathComparisons;
+  target.details["memory_idle_calls"] += source.memoryIdleCalls;
+  target.details["memory_idle_work"] += source.memoryIdleWork;
+  target.details["memory_idle_aggregate_nodes"] +=
+      source.memoryIdleAggregateNodes;
+  target.details["memory_idle_leaf_visits"] +=
+      source.memoryIdleLeafVisits;
+  target.details["memory_normalization_queries"] +=
+      source.memoryNormalizationQueries;
+  target.details["memory_normalization_hits"] +=
+      source.memoryNormalizationHits;
+  target.details["memory_normalization_misses"] +=
+      source.memoryNormalizationMisses;
+  target.details["memory_normalization_work"] +=
+      source.memoryNormalizationWork;
+  target.details["memory_normalization_reused_work"] +=
+      source.memoryNormalizationReusedWork;
+  target.details["memory_expression_fact_entries"] +=
+      source.memoryExpressionFactEntries;
+  target.details["memory_expression_fact_bytes"] +=
+      source.memoryExpressionFactBytes;
+  target.details["memory_expression_fact_reuses"] +=
+      source.memoryExpressionFactReuses;
+  target.details["memory_constant_queries"] +=
+      source.memoryConstantQueries;
+  target.details["memory_constant_hits"] += source.memoryConstantHits;
+  target.details["memory_constant_misses"] += source.memoryConstantMisses;
+  target.details["memory_type_binding_queries"] +=
+      source.memoryTypeBindingQueries;
+  target.details["memory_type_binding_work"] +=
+      source.memoryTypeBindingWork;
+  target.details["memory_aggregate_selection_nodes"] +=
+      source.memoryAggregateSelectionNodes;
+  target.details["memory_aggregate_leaf_visits"] +=
+      source.memoryAggregateLeafVisits;
+  target.details["memory_closure_work"] += source.memoryClosureWork;
+  target.details["memory_proposal_collection_work"] +=
+      source.memoryProposalCollectionWork;
+  target.details["memory_grant_facts_work"] += source.memoryGrantFactsWork;
+  target.details["memory_read_coverage_work"] +=
+      source.memoryReadCoverageWork;
+  target.details["memory_proposal_index_work"] +=
+      source.memoryProposalIndexWork;
+  target.details["memory_conflict_proof_work"] +=
+      source.memoryConflictProofWork;
+  target.details["memory_pin_proof_work"] += source.memoryPinProofWork;
   target.details["resolved_checks"] += source.resolvedChecks;
   target.details["source_check_plan_entries"] += source.planEntries;
   target.details["source_check_plan_bytes"] += source.planBytes;

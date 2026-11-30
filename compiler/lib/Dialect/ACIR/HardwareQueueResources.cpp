@@ -1,5 +1,6 @@
 #include "HardwareQueueResources.h"
 #include "HardwareGrantProof.h"
+#include "HardwareSourceCheckPreflight.h"
 #include "ACIRSourceContracts.h"
 #include "SourceCheckBudget.h"
 #include "HardwareSourceChecks.h"
@@ -7,6 +8,7 @@
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/ScopeExit.h"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -113,15 +115,35 @@ FailureOr<uint64_t> ordinal(DictionaryAttr row, StringRef key, Operation *site) 
   return uint64_t(value.getInt());
 }
 class QueueWiringProof {
+  struct MemoryBitsFact {
+    uint64_t width;
+    std::optional<MathIntAttr> constant;
+  };
+  struct MemoryExpressionFacts {
+    struct NormalizedEntry {
+      HardwareIdentityScope input;
+      HardwareIdentityEndpoint output;
+      uint64_t buildWork;
+    };
+    struct BitsEntry {
+      HardwareIdentityEndpoint endpoint;
+      std::optional<MemoryBitsFact> fact;
+    };
+    llvm::DenseMap<Value, SmallVector<NormalizedEntry, 0>> normalized;
+    llvm::DenseMap<Value, SmallVector<BitsEntry, 0>> bits;
+  };
+
 public:
   QueueWiringProof(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
                    ModuleOp module, const HardwareBindings &bindings,
                    llvm::DenseSet<OpOperand *> &verifiedUses,
                    QueueDemandInventory &demandInventory,
-                   bool authenticate = true)
+                   bool authenticate = true,
+                   SourceCheckBuildMetrics *metrics = nullptr)
       : analysis(analysis), budget(budget), module(module), bindings(bindings),
         scope{module, bindings, {}}, verifiedUses(verifiedUses),
-        demandInventory(demandInventory), authenticate(authenticate) {}
+        demandInventory(demandInventory), authenticate(authenticate),
+        metrics(metrics) {}
 
   FailureOr<uint64_t> incomingMemoryPorts() { return memoryIncomingCount(); }
   FailureOr<uint64_t> incomingMemoryReadPorts() {
@@ -129,8 +151,17 @@ public:
   }
 
   LogicalResult run() {
-    if (authenticate && failed(memoryWiring())) return failure();
-    if (failed(childSummaryRoots())) return failure();
+    {
+      SourceCheckBudget::PhaseScope phase(budget,
+                                          "queue resource memory wiring");
+      if (authenticate && failed(memoryWiring())) return failure();
+    }
+    {
+      SourceCheckBudget::PhaseScope phase(budget,
+                                          "queue resource child summaries");
+      if (failed(childSummaryRoots())) return failure();
+    }
+    SourceCheckBudget::PhaseScope phase(budget, "queue resource body wiring");
     auto raw = module->getAttr("ac.queue_wiring");
     if (!raw) {
       if (module.getBody().hasOneBlock())
@@ -405,6 +436,8 @@ private:
     return sampleFor(rule, bindings);
   }
   LogicalResult privateUses() {
+    SourceCheckBudget::PhaseScope phase(budget,
+                                        "queue resource private-use closure");
     // Rule yields and identity routes may expose an enable through another
     // payload slot, so compare SSA origins. Child summaries are actual private
     // control boundaries: their underlying authored out_ready can also be used
@@ -490,9 +523,17 @@ private:
     return budget.debit(count, site);
   }
   FailureOr<HardwareIdentityEndpoint> normal(Value value, const HardwareIdentityScope &at) {
+    uint64_t workBefore = budget.currentWorkUnits();
+    if (measureMemoryExpressions && metrics)
+      ++metrics->memoryNormalizationQueries;
+    llvm::scope_exit recordWork([&] {
+      if (measureMemoryExpressions && metrics)
+        metrics->memoryNormalizationWork +=
+            budget.currentWorkUnits() - workBefore;
+    });
     if (failed(step(module))) return failure();
-    auto found = normalized.find(value);
-    if (found != normalized.end())
+    auto found = memoryExpressionFacts.normalized.find(value);
+    if (found != memoryExpressionFacts.normalized.end())
       for (const auto &entry : found->second) {
         if (failed(step(module, 1 + std::min(entry.input.path.size(), at.path.size())))) return failure();
         if (entry.input.root != at.root || entry.input.path != at.path) continue;
@@ -504,37 +545,119 @@ private:
         // actual occurrence/domain/resource and physical pin proofs still run.
         if (failed(step(module, SourceCheckBudget::add(1 + entry.output.scope.path.size(),
                                                       SourceCheckBudget::bindings(entry.output.scope.rootBindings))))) return failure();
+        if (measureMemoryExpressions && metrics)
+          ++metrics->memoryNormalizationHits;
+        if (measureMemoryExpressions && metrics) {
+          ++metrics->memoryExpressionFactReuses;
+          metrics->memoryNormalizationReusedWork += entry.buildWork;
+        }
         return entry.output;
       }
+    if (measureMemoryExpressions && metrics)
+      ++metrics->memoryNormalizationMisses;
+    uint64_t buildStart = budget.currentWorkUnits();
     auto endpoint = makeIdentityEndpoint(value, at, analysis, budget);
     if (failed(endpoint)) return failure();
     auto output = normalizeIdentityEndpoint(*endpoint,
         {HardwareIdentityTraversal::OrdinaryInstances, {}}, analysis, budget);
-    if (failed(output) || failed(pay(sizeof(NormalizedEntry) +
-          SourceCheckBudget::multiply(sizeof(InstanceOp), at.path.size() + output->scope.path.size()) +
-          SourceCheckBudget::multiply(8, SourceCheckBudget::add(SourceCheckBudget::bindings(at.rootBindings),
-                                                              SourceCheckBudget::bindings(output->scope.rootBindings))) +
-          (found == normalized.end() ? sizeof(Value) + 64 : 0)))) return failure();
-    if (found == normalized.end()) found = normalized.try_emplace(value).first;
-    found->second.push_back({at, *output});
+    if (failed(output)) return failure();
+    uint64_t buildWork = budget.currentWorkUnits() - buildStart;
+    uint64_t retainedBytes = SourceCheckBudget::add(
+        sizeof(MemoryExpressionFacts::NormalizedEntry),
+        SourceCheckBudget::add(
+            SourceCheckBudget::multiply(
+                sizeof(InstanceOp),
+                SourceCheckBudget::add(at.path.size(),
+                                       output->scope.path.size())),
+            SourceCheckBudget::multiply(
+                8, SourceCheckBudget::add(
+                       SourceCheckBudget::bindings(at.rootBindings),
+                       SourceCheckBudget::bindings(
+                           output->scope.rootBindings)))));
+    uint64_t storedBytes = SourceCheckBudget::add(
+        retainedBytes, found == memoryExpressionFacts.normalized.end()
+                           ? sizeof(Value) + 64
+                           : 0);
+    if (failed(pay(storedBytes)))
+      return failure();
+    if (found == memoryExpressionFacts.normalized.end())
+      found = memoryExpressionFacts.normalized.try_emplace(value).first;
+    found->second.push_back({at, *output, buildWork});
+    if (measureMemoryExpressions && metrics) {
+      ++metrics->memoryExpressionFactEntries;
+      metrics->memoryExpressionFactBytes += storedBytes;
+    }
     return *output;
+  }
+  FailureOr<std::optional<MemoryBitsFact>> memoryBitsFact(
+      const HardwareIdentityEndpoint &endpoint) {
+    auto build = [&]() -> FailureOr<std::optional<MemoryBitsFact>> {
+      std::optional<MemoryBitsFact> fact;
+      if (!isa<BitsType>(endpoint.resolvedType)) return fact;
+      auto constant = endpoint.value.getDefiningOp<BitsConstantOp>();
+      if (!constant) return fact;
+      auto bound = scopeBindings(endpoint.scope);
+      if (failed(bound)) return failure();
+      auto width = analysis.getPackedWidth(endpoint.resolvedType, *bound,
+                                           constant);
+      auto value = analysis.evaluateStatic(constant.getValue(), *bound,
+                                           constant);
+      if (failed(width) || failed(value)) return failure();
+      return std::optional<MemoryBitsFact>(
+          MemoryBitsFact{*width, dyn_cast<MathIntAttr>(*value)});
+    };
+    if (!measureMemoryExpressions) return build();
+    if (measureMemoryExpressions && metrics)
+      ++metrics->memoryConstantQueries;
+    auto found = memoryExpressionFacts.bits.find(endpoint.value);
+    if (found != memoryExpressionFacts.bits.end()) {
+      for (const auto &entry : found->second) {
+        if (failed(step(module))) return failure();
+        if (entry.endpoint.resolvedType != endpoint.resolvedType ||
+            !same(entry.endpoint, endpoint))
+          continue;
+        if (measureMemoryExpressions && metrics) {
+          ++metrics->memoryConstantHits;
+          ++metrics->memoryExpressionFactReuses;
+        }
+        return entry.fact;
+      }
+    }
+    if (measureMemoryExpressions && metrics)
+      ++metrics->memoryConstantMisses;
+    auto built = build();
+    if (failed(built)) return failure();
+    auto fact = *built;
+    uint64_t retainedBytes = SourceCheckBudget::add(
+        sizeof(MemoryExpressionFacts::BitsEntry),
+        SourceCheckBudget::add(
+            SourceCheckBudget::multiply(sizeof(InstanceOp),
+                                        endpoint.scope.path.size()),
+            SourceCheckBudget::multiply(
+                8, SourceCheckBudget::bindings(
+                       endpoint.scope.rootBindings))));
+    uint64_t storedBytes = SourceCheckBudget::add(
+        retainedBytes, found == memoryExpressionFacts.bits.end()
+                           ? sizeof(Value) + 64
+                           : 0);
+    if (failed(pay(storedBytes)))
+      return failure();
+    if (found == memoryExpressionFacts.bits.end())
+      found = memoryExpressionFacts.bits.try_emplace(endpoint.value).first;
+    found->second.push_back({endpoint, fact});
+    if (measureMemoryExpressions && metrics) {
+      ++metrics->memoryExpressionFactEntries;
+      metrics->memoryExpressionFactBytes += storedBytes;
+    }
+    return fact;
   }
   // The caller may already have authenticated the complete normalized scope.
   // Read that endpoint once instead of repeating normalization for both bits.
   FailureOr<std::optional<bool>> literal(const HardwareIdentityEndpoint &endpoint) {
-    auto constant = endpoint.value.getDefiningOp<BitsConstantOp>();
-    if (!constant) return std::optional<bool>();
-    HardwareBindings bound = endpoint.scope.rootBindings;
-    for (auto instance : endpoint.scope.path) {
-      auto next = analysis.bindInstance(instance, bound);
-      if (failed(next)) return failure();
-      bound = *next;
-    }
-    auto evaluated = analysis.evaluateStatic(constant.getValue(), bound, constant);
-    if (failed(evaluated)) return failure();
-    auto integer = dyn_cast<MathIntAttr>(*evaluated);
-    if (!integer) return std::optional<bool>();
-    llvm::APSInt value(integer.getCanonicalValue());
+    auto fact = memoryBitsFact(endpoint);
+    if (failed(fact)) return failure();
+    if (!*fact || !(**fact).constant) return std::optional<bool>();
+    llvm::APSInt value((**fact).constant->getCanonicalValue());
     if (value.isZero()) return std::optional<bool>(false);
     if (value == 1) return std::optional<bool>(true);
     return std::optional<bool>();
@@ -680,6 +803,14 @@ private:
     return success();
   }
   FailureOr<HardwareBindings> scopeBindings(const HardwareIdentityScope &at) {
+    uint64_t workBefore = budget.currentWorkUnits();
+    if (measureMemoryExpressions && metrics)
+      ++metrics->memoryTypeBindingQueries;
+    llvm::scope_exit recordWork([&] {
+      if (measureMemoryExpressions && metrics)
+        metrics->memoryTypeBindingWork +=
+            budget.currentWorkUnits() - workBefore;
+    });
     HardwareBindings result = at.rootBindings;
     for (InstanceOp instance : at.path) {
       if (failed(step(instance))) return failure();
@@ -759,6 +890,7 @@ private:
     SmallVector<Attribute> path;
     std::function<LogicalResult(Value, Type, const HardwareIdentityScope &, unsigned)> visit =
         [&](Value value, Type type, const HardwareIdentityScope &at, unsigned depth) -> LogicalResult {
+      if (metrics) ++metrics->memoryAggregateSelectionNodes;
       if (depth > 128 || failed(step(module))) return failure();
       auto actual = normal(value, at);
       if (failed(actual)) return failure();
@@ -798,6 +930,7 @@ private:
         return success();
       }
       Value carrier = actual->value;
+      if (metrics) ++metrics->memoryAggregateLeafVisits;
       if (isa<EnumType>(type)) {
         auto conversion = carrier.getDefiningOp<EnumFromBitsOp>();
         if (!conversion || failed(allow(conversion, 0))) return failure();
@@ -1037,11 +1170,7 @@ private:
   ModuleOp module;
   const HardwareBindings &bindings;
   HardwareIdentityScope scope;
-  struct NormalizedEntry {
-    HardwareIdentityScope input;
-    HardwareIdentityEndpoint output;
-  };
-  llvm::DenseMap<Value, SmallVector<NormalizedEntry, 0>> normalized;
+  MemoryExpressionFacts memoryExpressionFacts;
   SmallVector<QueuePins> incomingPins, localPins;
   llvm::DenseMap<Value, unsigned> privateRoots;
   llvm::DenseMap<OpOperand *, unsigned> allowed;
@@ -1052,6 +1181,8 @@ private:
   llvm::DenseSet<OpOperand *> &verifiedUses;
   QueueDemandInventory &demandInventory;
   bool authenticate;
+  SourceCheckBuildMetrics *metrics;
+  bool measureMemoryExpressions = false;
 
 };
 } // namespace
@@ -1069,7 +1200,8 @@ FailureOr<MemoryPrivateInputCount> getMemoryPrivateInputCount(ModuleOp module,
   return MemoryPrivateInputCount{*reads, *pins};
 }
 LogicalResult verifyQueueResourceWiring(const HardwareAnalysis &analysis,
-    ArrayRef<std::pair<ModuleOp, HardwareBindings>> scopes, SourceCheckBudget &budget) {
+    ArrayRef<std::pair<ModuleOp, HardwareBindings>> scopes,
+    SourceCheckBudget &budget, SourceCheckBuildMetrics *metrics) {
   QueueDemandInventory demands;
   SmallVector<const std::pair<ModuleOp, HardwareBindings> *, 0> verifiedRoots;
   for (const auto &entry : scopes) {
@@ -1092,7 +1224,7 @@ LogicalResult verifyQueueResourceWiring(const HardwareAnalysis &analysis,
     if (verified) continue;
     llvm::DenseSet<OpOperand *> uses;
     if (failed(QueueWiringProof(analysis, budget, module, bindings, uses,
-                                demands).run())) return failure();
+                                demands, true, metrics).run())) return failure();
     // Only a complete proof establishes this exact module/binding root.
     // Descendant visits do not establish an independently checked child root.
     if (failed(budget.debit(SourceCheckBudget::add(

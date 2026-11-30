@@ -6,6 +6,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 
 namespace acir::ac::detail {
+struct SourceCheckBuildMetrics;
 /// A bare Queue predicate can replace the path select only at a root access
 /// with a unique same-owner proposal whose retained raw path is literal one.
 mlir::FailureOr<mlir::Value> proveUnconditionalQueuePath(
@@ -31,6 +32,6 @@ mlir::FailureOr<MemoryPrivateInputCount> getMemoryPrivateInputCount(
 mlir::LogicalResult verifyQueueResourceWiring(
     const HardwareAnalysis &analysis,
     llvm::ArrayRef<std::pair<ModuleOp, HardwareBindings>> scopes,
-    SourceCheckBudget &budget);
+    SourceCheckBudget &budget, SourceCheckBuildMetrics *metrics = nullptr);
 }
 #endif

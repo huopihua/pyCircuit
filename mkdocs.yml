@@ -116,6 +116,7 @@ nav:
       - Transactional Resource IR: development/transactional-resource-ir.md
       - Compiler Benchmark Delivery: development/compiler-benchmark-delivery.md
       - Issue 431 Compiler Baseline: development/issue-431-baseline.md
+      - Issue 431 Transaction and Routing Architecture: development/issue-431-transaction-routing-architecture.md
       - Implementation Guide: development/implementation-guide.md
       - Contributing: development/contributing-workflow.md
       - Testing: development/testing-and-gates.md

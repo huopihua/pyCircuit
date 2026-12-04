@@ -104,7 +104,7 @@ FailureOr<Value> Importer::enumToBits(Value value, const AstNode &node,
                             ac::EnumToBitsOp::getOperationName(), {value},
                             TypeRange{bitsType}, {});
   ac::HardwareBindings bindings;
-  bindings.owner = operation->getParentOfType<ac::ModuleOp>();
+  bindings.owner = sourceHardwareOwner(operation);
   if (failed(analysis.verifyEnumValueOperation(operation, bindings)))
     return failure();
   fixedValues.insert(operation->getResult(0));
@@ -138,7 +138,7 @@ Importer::enumFromBits(const AstNode &call, OpBuilder &at,
                             TypeRange{type, internalBits(1, call, symbol)}, {});
   ac::HardwareAnalysis analysis(*body);
   ac::HardwareBindings bindings;
-  bindings.owner = operation->getParentOfType<ac::ModuleOp>();
+  bindings.owner = sourceHardwareOwner(operation);
   if (failed(analysis.verifyEnumValueOperation(operation, bindings)))
     return failure();
   remember(operation->getResult(1), ac::detail::ValueKind::Boolean);
@@ -1035,7 +1035,7 @@ FailureOr<SourceIndexAdmission> Importer::proveIndex(Value table, Value index,
     Operation *site = table.getDefiningOp() ? table.getDefiningOp()
         : cast<BlockArgument>(table).getOwner()->getParentOp();
     ac::HardwareBindings lexical;
-    lexical.owner = isa<ac::ModuleOp>(site) ? site : site->getParentOfType<ac::ModuleOp>().getOperation();
+    lexical.owner = sourceHardwareOwner(site);
     if (failed(ac::detail::verifySourceTemplateType(analysis, type, lexical, site)))
       return failure();
     auto info = valueInfo(index);
@@ -1146,6 +1146,35 @@ FailureOr<Value> Importer::tableUpdate(Value table, Value index,
     if (failed(selected))
       return failure();
     value = *selected;
+  } else if (structuredSource) {
+    // Mask the selected field against this row's own old field. Rebuilding a
+    // whole row read through the index would poison unrelated fields on X/Z.
+    SmallVector<std::pair<Value, DictionaryAttr>> parents;
+    Value previous = old;
+    for (Attribute fieldName : fieldPath) {
+      auto field = accessField(previous.getType(),
+                               cast<StringAttr>(fieldName).getValue());
+      if (failed(field))
+        return failure();
+      auto read = readAccessField(previous, *field, node, nested);
+      if (failed(read))
+        return failure();
+      parents.push_back({previous, *field});
+      previous = *read;
+    }
+    auto selected = select(equal, next, previous, node, nested, symbol);
+    if (failed(selected))
+      return failure();
+    rememberStructField(*selected, parents.back().second, node);
+    value = *selected;
+    for (auto [parent, field] : llvm::reverse(parents)) {
+      auto updated = replaceField(parent, field.getAs<StringAttr>("name").getValue(),
+                                  value, node, nested, symbol,
+                                  /*preserveProjectionWitnesses=*/false);
+      if (failed(updated))
+        return failure();
+      value = *updated;
+    }
   } else {
     // The index equality masks data only; the source owner enable is separate.
     // Use each current element as the base so untouched fields never read
@@ -1206,8 +1235,7 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
     auto constant = value.getDefiningOp<ac::BitsConstantOp>();
     ac::HardwareBindings lexical;
     auto *parent = at.getBlock()->getParentOp();
-    lexical.owner = isa<ac::ModuleOp>(parent) ? parent
-        : parent->getParentOfType<ac::ModuleOp>().getOperation();
+    lexical.owner = sourceHardwareOwner(parent);
     bool contextualStaticConstant = *equivalent && constant &&
         (!closed || !llvm::APSInt(closed.getCanonicalValue()).isNegative()) &&
         ((!targetBits.getLiteralWidth() &&
@@ -1218,7 +1246,8 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
         if (failed(ac::StaticExprAttr::verify(
                 [&] { return constant.emitOpError(); }, expression.getTree())) ||
             failed(ac::detail::verifyHardwareAttributeScope(expression,
-                                                             lexical.owner)))
+                                                             lexical.owner ? lexical.owner
+                                                                           : parent)))
           return failure();
     if (!contextualStaticConstant) {
       if (*equivalent &&

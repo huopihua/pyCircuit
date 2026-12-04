@@ -246,6 +246,33 @@ def test_saved_transaction_surface_rejects_a_wide_register_clock(
     _reject(tmp_path, package, assembly, "explicit register pin type")
 
 
+def test_final_receipts_reject_retired_source_ir(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    final = transaction_packages["Clocked"].parent / "Clocked.ac"
+    contents = final.read_text(encoding="utf-8")
+    inputs = re.search(r"^\s*\^bb\d+\((%\w+): !ac\.bits<1>[^\n]*\):", contents, re.M)
+    assert inputs, contents
+    retired = (
+        f'\n    %legacy_predicate = "ac.source.predicate"({inputs[1]})'
+        " : (!ac.bits<1>) -> i1"
+    )
+    tampered = tmp_path / "retired-source-op.ac"
+    tampered.write_text(contents[:inputs.end()] + retired + contents[inputs.end():], encoding="utf-8")
+    native = _native() / "bin"
+    commands = (
+        [native / "pycircuit-opt", tampered, "--ac-verify-hardware"],
+        [native / "pycircuit-emit", tampered, "--target", "cpp"],
+        [native / "pycircuit-emit", tampered, "--target", "verilog"],
+    )
+    for command in commands:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, env=_environment()
+        )
+        assert result.returncode != 0
+        assert "unregistered operation 'ac.source.predicate'" in result.stderr
+
+
 def test_final_rule_does_not_admit_a_structured_state_write(
     tmp_path: Path, transaction_packages: dict[str, Path]
 ) -> None:
@@ -270,6 +297,28 @@ def test_final_rule_does_not_admit_a_structured_state_write(
     assert "requires an ordered Rule or Method body" in rejected.stderr
 
 
+def test_retired_transaction_registration_marker_rejects_saved_programs(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    entry = "module attributes {"
+    assert assembly.startswith(entry)
+    marker = entry + "ac.registration_entry, "
+    _reject(tmp_path, package, assembly.replace(entry, marker, 1), "ac.registration_entry")
+
+    final = package.parent / "Top.ac"
+    assembly = final.read_text(encoding="utf-8")
+    assert assembly.startswith(entry)
+    invalid = tmp_path / "forged-registration.ac"
+    invalid.write_text(assembly.replace(entry, marker, 1), encoding="utf-8")
+    rejected = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", invalid, "--ac-verify-hardware"],
+        capture_output=True, text=True, check=False, env=_environment(),
+    )
+    assert rejected.returncode != 0
+    assert "ac.registration_entry" in rejected.stderr
+
 @pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
 def test_branch_yields_match_the_structured_result_contract(
     tmp_path: Path, transaction_packages: dict[str, Path], result: str
@@ -290,6 +339,39 @@ def test_branch_yields_match_the_structured_result_contract(
     )
     assert count == 1
     _reject(tmp_path, package, assembly, "values must match the conditional results")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "ac.branch",
+        "ac.state",
+        "ac.state.read",
+        "ac.state.write",
+        "ac.formal.write",
+        "ac.transaction",
+        "ac.queue",
+        "ac.queue.pop",
+        "ac.queue.peek",
+        "ac.queue.push",
+        "ac.source.index",
+        "ac.source.predicate",
+    ],
+)
+def test_native_parser_no_longer_registers_retired_source_ops(
+    tmp_path: Path, operation: str,
+) -> None:
+    old = tmp_path / "retired-source-op.ac"
+    old.write_text(f'module {{ "{operation}"() : () -> () }}\n', encoding="utf-8")
+    result = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", old],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_environment(),
+    )
+    assert result.returncode != 0
+    assert f"unregistered operation '{operation}'" in result.stderr
 
 
 @pytest.mark.parametrize(

@@ -67,3 +67,20 @@ def test_final_hwir_retains_marker_compatibility(tmp_path: Path, marker: int) ->
         )
         assert emitted.returncode == 0, emitted.stderr
         assert json.loads(emitted.stdout)["entry"]["definition"] == '@"compat.top.Passthrough"'
+
+    routed = tmp_path / "retired-routed.ac"
+    routed.write_text(
+        assembly.replace('ac.stage = "final"', 'ac.stage = "routed"'),
+        encoding="utf-8",
+    )
+    runners = [[native / "pycircuit-opt", routed]]
+    runners.extend(
+        [native / "pycircuit-emit", routed, "--target", target]
+        for target in ("cpp", "verilog")
+    )
+    for command in runners:
+        rejected = subprocess.run(
+            command, check=False, capture_output=True, text=True, env=environment
+        )
+        assert rejected.returncode != 0
+        assert "retired Routed GFIR cannot be loaded" in rejected.stderr

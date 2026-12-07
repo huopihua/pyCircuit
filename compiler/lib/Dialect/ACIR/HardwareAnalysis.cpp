@@ -23,15 +23,24 @@ HardwareAnalysis::HardwareAnalysis(mlir::ModuleOp package) : package(package) {
       symbols.try_emplace(name.getValue(), &op);
     if (auto module = dyn_cast<ModuleOp>(op)) {
       definitions.push_back(module);
-      HardwareDefinitionPlanId id = definitionPlans.size();
-      definitionPlanIndex.try_emplace(&op, id);
-      HardwareDefinitionSemanticPlan plan;
-      plan.id = id;
-      plan.definition = module;
-      definitionPlans.push_back(std::move(plan));
     }
     if (auto record = dyn_cast<StructOp>(op))
       structures.push_back(record);
+  }
+}
+void HardwareAnalysis::ensureSemanticPlan() const {
+  if (semanticPlanBuilt)
+    return;
+  semanticPlanBuilt = true;
+  if (!package)
+    return;
+  for (auto definition : definitions) {
+    HardwareDefinitionPlanId id = definitionPlans.size();
+    definitionPlanIndex.try_emplace(definition, id);
+    HardwareDefinitionSemanticPlan plan;
+    plan.id = id;
+    plan.definition = definition;
+    definitionPlans.push_back(std::move(plan));
   }
   package.walk([&](Operation *operation) {
     packageOperations.push_back(operation);
@@ -47,20 +56,25 @@ HardwareAnalysis::HardwareAnalysis(mlir::ModuleOp package) : package(package) {
     definitionOperationIndex.try_emplace(operation, found->second);
   });
 }
-SmallVector<ModuleOp> HardwareAnalysis::getDefinitions() const {
-  return definitions;
+ArrayRef<Operation *> HardwareAnalysis::getPackageOperations() const {
+  ensureSemanticPlan();
+  return packageOperations;
 }
-SmallVector<StructOp> HardwareAnalysis::getStructs() const {
-  return structures;
+ArrayRef<HardwareDefinitionSemanticPlan>
+HardwareAnalysis::getDefinitionPlans() const {
+  ensureSemanticPlan();
+  return definitionPlans;
 }
 const HardwareDefinitionSemanticPlan *
 HardwareAnalysis::lookupDefinitionPlan(Operation *definition) const {
+  ensureSemanticPlan();
   auto found = definitionPlanIndex.find(definition);
   return found == definitionPlanIndex.end() ? nullptr
                                              : &definitionPlans[found->second];
 }
 const HardwareDefinitionSemanticPlan *
 HardwareAnalysis::lookupOperationPlan(Operation *operation) const {
+  ensureSemanticPlan();
   auto found = definitionOperationIndex.find(operation);
   return found == definitionOperationIndex.end()
              ? nullptr
@@ -68,6 +82,7 @@ HardwareAnalysis::lookupOperationPlan(Operation *operation) const {
 }
 HardwareSemanticPlanStatistics
 HardwareAnalysis::semanticPlanStatistics() const {
+  ensureSemanticPlan();
   HardwareSemanticPlanStatistics statistics;
   statistics.definitions = definitionPlans.size();
   statistics.operations = packageOperations.size();
@@ -88,14 +103,20 @@ HardwareAnalysis::semanticPlanStatistics() const {
 LogicalResult HardwareAnalysis::authenticateSemanticPlan() const {
   if (!package)
     return failure();
-  SmallVector<Operation *, 0> currentOperations;
-  package.walk(
-      [&](Operation *operation) { currentOperations.push_back(operation); });
-  if (!llvm::equal(packageOperations, currentOperations))
+  ensureSemanticPlan();
+  if (packageOperations.size() > std::numeric_limits<uint32_t>::max())
     return package.emitOpError()
-           << "hardware semantic plan differs from current package";
-  SmallVector<size_t, 0> planOffsets(definitionPlans.size());
-  for (Operation *operation : currentOperations) {
+           << "hardware semantic plan exceeds operation identity capacity";
+  uint32_t packageOffset = 0;
+  SmallVector<uint32_t, 0> planOffsets(definitionPlans.size());
+  bool operationOrderDiffers = false;
+  bool ownershipDiffers = false;
+  package.walk([&](Operation *operation) {
+    if (packageOffset >= packageOperations.size() ||
+        packageOperations[packageOffset++] != operation) {
+      operationOrderDiffers = true;
+      return WalkResult::interrupt();
+    }
     Operation *owner = operation;
     while (owner && owner->getParentOp() != package.getOperation())
       owner = owner->getParentOp();
@@ -103,15 +124,28 @@ LogicalResult HardwareAnalysis::authenticateSemanticPlan() const {
       owner = nullptr;
     auto found = definitionPlanIndex.find(owner);
     if (found == definitionPlanIndex.end())
-      continue;
+      return WalkResult::advance();
     auto id = found->second;
-    size_t &offset = planOffsets[id];
+    if (definitionPlans[id].operations.size() >
+        std::numeric_limits<uint32_t>::max()) {
+      ownershipDiffers = true;
+      return WalkResult::interrupt();
+    }
+    uint32_t &offset = planOffsets[id];
     if (offset >= definitionPlans[id].operations.size() ||
-        definitionPlans[id].operations[offset++] != operation)
-      return package.emitOpError()
-             << "hardware semantic plan definition ownership differs from "
-                "current package";
-  }
+        definitionPlans[id].operations[offset++] != operation) {
+      ownershipDiffers = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (operationOrderDiffers || packageOffset != packageOperations.size())
+    return package.emitOpError()
+           << "hardware semantic plan differs from current package";
+  if (ownershipDiffers)
+    return package.emitOpError()
+           << "hardware semantic plan definition ownership differs from "
+              "current package";
   for (auto [id, offset] : llvm::enumerate(planOffsets))
     if (offset != definitionPlans[id].operations.size())
       return package.emitOpError()

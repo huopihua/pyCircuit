@@ -241,15 +241,11 @@ public:
   explicit HardwareAnalysis(mlir::Operation *operation)
       : HardwareAnalysis(mlir::cast<mlir::ModuleOp>(operation)) {}
   mlir::ModuleOp getPackage() const override { return package; }
-  llvm::SmallVector<ModuleOp> getDefinitions() const;
-  llvm::SmallVector<StructOp> getStructs() const;
-  llvm::ArrayRef<mlir::Operation *> getPackageOperations() const {
-    return packageOperations;
-  }
+  llvm::ArrayRef<ModuleOp> getDefinitions() const { return definitions; }
+  llvm::ArrayRef<StructOp> getStructs() const { return structures; }
+  llvm::ArrayRef<mlir::Operation *> getPackageOperations() const;
   llvm::ArrayRef<HardwareDefinitionSemanticPlan>
-  getDefinitionPlans() const {
-    return definitionPlans;
-  }
+  getDefinitionPlans() const;
   const HardwareDefinitionSemanticPlan *
   lookupDefinitionPlan(mlir::Operation *definition) const;
   const HardwareDefinitionSemanticPlan *
@@ -397,6 +393,7 @@ public:
   mlir::LogicalResult verify() const;
 
 private:
+  void ensureSemanticPlan() const;
   mlir::FailureOr<HardwareBindings>
   bindOccurrence(mlir::Operation *operation,
                  const HardwareBindings &parent) const;
@@ -406,12 +403,13 @@ private:
   llvm::StringMap<mlir::Operation *> symbols;
   llvm::SmallVector<ModuleOp> definitions;
   llvm::SmallVector<StructOp> structures;
-  llvm::SmallVector<mlir::Operation *, 0> packageOperations;
-  llvm::SmallVector<HardwareDefinitionSemanticPlan, 0> definitionPlans;
-  llvm::DenseMap<mlir::Operation *, HardwareDefinitionPlanId>
+  mutable llvm::SmallVector<mlir::Operation *, 0> packageOperations;
+  mutable llvm::SmallVector<HardwareDefinitionSemanticPlan, 0> definitionPlans;
+  mutable llvm::DenseMap<mlir::Operation *, HardwareDefinitionPlanId>
       definitionPlanIndex;
-  llvm::DenseMap<mlir::Operation *, HardwareDefinitionPlanId>
+  mutable llvm::DenseMap<mlir::Operation *, HardwareDefinitionPlanId>
       definitionOperationIndex;
+  mutable bool semanticPlanBuilt = false;
   mutable llvm::DenseMap<mlir::Type, llvm::SmallVector<PackedLeaf>> layouts;
   mutable llvm::SmallVector<std::pair<mlir::Attribute, mlir::Operation *>>
       demandedStatic;

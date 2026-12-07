@@ -65,7 +65,6 @@ public:
       metrics->irWalks = semantic.constructionWalks;
       ++metrics->irWalks;
       metrics->visitedNodes += semantic.visitedNodes;
-      metrics->visitedNodes += semantic.visitedNodes;
       metrics->planEntries = semantic.entries + plan.bindings.size() +
                              plan.owners.size() +
                              plan.checks.size() + plan.commits.size() +

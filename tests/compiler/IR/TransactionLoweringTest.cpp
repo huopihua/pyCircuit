@@ -2560,7 +2560,10 @@ TEST_F(TransactionLoweringTest,
                                                       preparationBudget);
     });
     ASSERT_TRUE(mlir::succeeded(prepared)) << diagnostics;
-    ASSERT_FALSE((*prepared)->sourceProof.definitions.empty());
+    ASSERT_TRUE((*prepared)->sourceProof.definitions);
+    EXPECT_EQ((*prepared)->sourceProof.definitions,
+              analysis.shareDefinitionPlans());
+    ASSERT_FALSE((*prepared)->sourceProof.definitions->empty());
     ASSERT_FALSE((*prepared)->sourceProof.modules.empty());
     detail::SourceCheckBudget materializationBudget(limits);
     auto materialized = capture([&] {

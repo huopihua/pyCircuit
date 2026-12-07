@@ -200,7 +200,9 @@ struct SourceProofModuleFacts {
 /// independently authenticates these borrowed identities against the current
 /// source IR before any occurrence consumes them.
 struct FrozenSourceProofPlan {
-  llvm::SmallVector<ac::TransactionDefinitionPlan, 0> definitions;
+  std::shared_ptr<
+      const llvm::SmallVector<ac::TransactionDefinitionPlan, 0>>
+      definitions;
   llvm::SmallVector<SourceProofModuleFacts, 0> modules;
   llvm::DenseMap<mlir::Operation *, unsigned> moduleIndex;
 };

@@ -4770,7 +4770,7 @@ void runTransactionStateAnalysis(
 
 SourceTransactionStateAnalysis::SourceTransactionStateAnalysis(Operation *op) {
   runTransactionStateAnalysis(
-      op, definitionPlans, definitionPlanIndex, definitionOperationIndex,
+      op, *definitionPlans, definitionPlanIndex, definitionOperationIndex,
       moduleStates, plans, analysisWork, definitionSummaryBuilds,
       definitionSummaryOperationVisits, irWalks, visitedNodes, valid);
 }
@@ -4823,7 +4823,7 @@ FailureOr<uint64_t> SourceTransactionStateAnalysis::verifyOccurrences(
 void SourceTransactionStateAnalysis::collectMetrics(
     acir::metrics::CompilerPhaseMetrics &metrics) const {
   metrics.work = analysisWork;
-  metrics.definitions = definitionPlans.size();
+  metrics.definitions = definitionPlans->size();
   metrics.occurrences = plans.size();
   metrics.irWalks = irWalks;
   metrics.visitedNodes = visitedNodes;
@@ -4832,13 +4832,13 @@ void SourceTransactionStateAnalysis::collectMetrics(
       definitionSummaryOperationVisits;
   uint64_t valueCount = 0, versionCount = 0, eventCount = 0;
   uint64_t branchCount = 0, joinCount = 0, frameCount = 0;
-  metrics.planEntries = definitionPlans.size() + plans.size();
+  metrics.planEntries = definitionPlans->size() + plans.size();
   metrics.planBytes =
-      definitionPlans.capacity() * sizeof(TransactionDefinitionPlan) +
+      definitionPlans->capacity() * sizeof(TransactionDefinitionPlan) +
       plans.capacity() * sizeof(TransactionStatePlan) +
       definitionPlanIndex.getMemorySize() +
       definitionOperationIndex.getMemorySize();
-  for (const auto &definition : definitionPlans) {
+  for (const auto &definition : *definitionPlans) {
     auto statistics = definition.statistics();
     metrics.planEntries += statistics.entries;
     metrics.planBytes += statistics.bytes;
@@ -4897,9 +4897,9 @@ SourceTransactionStateAnalysis::lookupDefinitionPlan(
     return nullptr;
   auto found = definitionPlanIndex.find(callable);
   return found == definitionPlanIndex.end() ||
-                 found->second >= definitionPlans.size()
+                 found->second >= definitionPlans->size()
              ? nullptr
-             : &definitionPlans[found->second];
+             : &(*definitionPlans)[found->second];
 }
 
 std::optional<TransactionDefinitionPlanId>
@@ -4909,7 +4909,7 @@ SourceTransactionStateAnalysis::lookupDefinitionPlanId(
     return std::nullopt;
   auto found = definitionOperationIndex.find(operation);
   if (found == definitionOperationIndex.end() ||
-      found->second.definition >= definitionPlans.size())
+      found->second.definition >= definitionPlans->size())
     return std::nullopt;
   return found->second.definition;
 }

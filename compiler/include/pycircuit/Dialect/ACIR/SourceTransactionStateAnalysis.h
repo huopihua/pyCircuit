@@ -623,6 +623,13 @@ mlir::FailureOr<bool> memoryReadCoveredBy(
 class SourceTransactionStateAnalysis {
 public:
   explicit SourceTransactionStateAnalysis(mlir::Operation *package);
+  SourceTransactionStateAnalysis(const SourceTransactionStateAnalysis &) =
+      delete;
+  SourceTransactionStateAnalysis &
+  operator=(const SourceTransactionStateAnalysis &) = delete;
+  SourceTransactionStateAnalysis(SourceTransactionStateAnalysis &&) = default;
+  SourceTransactionStateAnalysis &
+  operator=(SourceTransactionStateAnalysis &&) = default;
   /// Independently verify the complete source occurrence inventory and routing
   /// identities. Fresh native admission and receiver/lifting checks always run;
   /// lexical-only packages need no state/effect plan reconstruction. A supplied
@@ -639,8 +646,12 @@ public:
   bool isValid() const { return valid; }
   uint64_t getAnalysisWork() const { return analysisWork; }
   llvm::ArrayRef<TransactionDefinitionPlan> getDefinitionPlans() const {
-    return valid ? llvm::ArrayRef<TransactionDefinitionPlan>(definitionPlans)
+    return valid ? llvm::ArrayRef<TransactionDefinitionPlan>(*definitionPlans)
                  : llvm::ArrayRef<TransactionDefinitionPlan>();
+  }
+  std::shared_ptr<const llvm::SmallVector<TransactionDefinitionPlan, 0>>
+  shareDefinitionPlans() const {
+    return valid ? definitionPlans : nullptr;
   }
   const TransactionDefinitionPlan *
   lookupDefinitionPlan(mlir::Operation *callable) const;
@@ -663,7 +674,9 @@ public:
   mlir::LogicalResult print(llvm::raw_ostream &output) const;
 
 private:
-  llvm::SmallVector<TransactionDefinitionPlan, 0> definitionPlans;
+  std::shared_ptr<llvm::SmallVector<TransactionDefinitionPlan, 0>>
+      definitionPlans =
+          std::make_shared<llvm::SmallVector<TransactionDefinitionPlan, 0>>();
   llvm::DenseMap<mlir::Operation *, TransactionDefinitionPlanId>
       definitionPlanIndex;
   /// Semantic operations map to their owner and stable offset in that owner's

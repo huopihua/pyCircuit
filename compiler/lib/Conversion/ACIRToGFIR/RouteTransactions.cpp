@@ -1507,8 +1507,9 @@ public:
             SourceCheckBudget::add(sourceProofEntries,
                                    SourceCheckBudget::bytes(sourceProofBytes))))
       return failure();
-    sourceProof.definitions.assign(analysis.getDefinitionPlans().begin(),
-                                   analysis.getDefinitionPlans().end());
+    sourceProof.definitions = analysis.shareDefinitionPlans();
+    if (!sourceProof.definitions)
+      return failure();
     for (const auto &plan : analysis.getPlans()) {
       if (failed(admit(plan)) || !charge(budget, plan.transaction, 2))
         return failure();
@@ -5386,7 +5387,7 @@ private:
       return reject(
           "original registration inventory differs from prepared schedule");
     auto work = ac::SourceTransactionStateAnalysis::verifyOccurrences(
-        prepared.original, occurrences, prepared.sourceProof.definitions);
+        prepared.original, occurrences, *prepared.sourceProof.definitions);
     if (failed(work) || !charge(budget, prepared.original, *work))
       return failure();
     return success();
@@ -7608,10 +7609,10 @@ private:
       };
       if (frame >= plan.frames.size() ||
           plan.frames[frame].definitionPlan >=
-              prepared.sourceProof.definitions.size())
+              prepared.sourceProof.definitions->size())
         return reject("original source replay definition identity differs");
       const auto &definition =
-          prepared.sourceProof.definitions[plan.frames[frame].definitionPlan];
+          (*prepared.sourceProof.definitions)[plan.frames[frame].definitionPlan];
       const auto *schedule = definition.lookupBlock(&source);
       if (!schedule)
         return reject("original source replay block schedule differs");
@@ -7887,10 +7888,10 @@ private:
           auto conditionFact = replay.fact(branch.condition, point());
           if (failed(conditionFact) || *conditionFact != branch.conditionFact)
             return reject("original branch predicate fact differs");
-          if (branch.definitionPlan >= prepared.sourceProof.definitions.size())
+          if (branch.definitionPlan >= prepared.sourceProof.definitions->size())
             return reject("original branch definition identity differs");
           const auto &definition =
-              prepared.sourceProof.definitions[branch.definitionPlan];
+              (*prepared.sourceProof.definitions)[branch.definitionPlan];
           auto effect = definition.needsSelection(branch.definitionOperation);
           if (!charge(budget, split) || !effect)
             return reject("original branch definition inventory differs");
@@ -9952,9 +9953,7 @@ public:
       metrics.routing->planEntries =
           facts.definitions.size() + facts.transactions.size() +
           facts.states.size() + facts.queues.size() +
-          facts.transactionSchedule.size() +
-          facts.sourceProof.definitions.size() +
-          facts.sourceProof.modules.size();
+          facts.transactionSchedule.size() + facts.sourceProof.modules.size();
       metrics.routing->planBytes =
           sizeof(detail::PreparedTransactionLowering) +
           facts.definitions.capacity() * sizeof(detail::DefinitionRouting) +
@@ -9964,18 +9963,15 @@ public:
           facts.queues.capacity() * sizeof(ac::InstanceOp) +
           facts.transactionSchedule.capacity() * sizeof(uint64_t) +
           facts.definitionIndex.getMemorySize() +
-          facts.sourceProof.definitions.capacity() *
-              sizeof(ac::TransactionDefinitionPlan) +
+          sizeof(facts.sourceProof.definitions) +
           facts.sourceProof.modules.capacity() *
               sizeof(detail::SourceProofModuleFacts) +
           facts.sourceProof.moduleIndex.getMemorySize();
       uint64_t sourceProofOperations = 0, sourceProofBranches = 0,
                sourceProofBlocks = 0, sourceProofStatements = 0,
                sourceProofStates = 0;
-      for (const auto &definition : facts.sourceProof.definitions) {
+      for (const auto &definition : *facts.sourceProof.definitions) {
         auto statistics = definition.statistics();
-        metrics.routing->planEntries += statistics.entries;
-        metrics.routing->planBytes += statistics.bytes;
         sourceProofOperations += statistics.operations;
         sourceProofBranches += statistics.branches;
         sourceProofBlocks += statistics.blocks;
@@ -9987,7 +9983,7 @@ public:
         sourceProofStates += module.stateDeclarations.size();
       }
       metrics.routing->details["source_proof_definition_plans"] =
-          facts.sourceProof.definitions.size();
+          facts.sourceProof.definitions->size();
       metrics.routing->details["source_proof_definition_operations"] =
           sourceProofOperations;
       metrics.routing->details["source_proof_branch_facts"] =

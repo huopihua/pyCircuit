@@ -207,7 +207,8 @@ public:
       // Finish every original definition's analysis before the first rewrite.
       // In particular, removable record transport must not hide dead cycles.
       ac::HardwareAnalysis original(input);
-      definitions = original.getDefinitions();
+      auto originalDefinitions = original.getDefinitions();
+      definitions.assign(originalDefinitions.begin(), originalDefinitions.end());
       for (ac::ModuleOp definition : definitions) {
         ac::HardwareBindings bindings;
         bindings.owner = definition;

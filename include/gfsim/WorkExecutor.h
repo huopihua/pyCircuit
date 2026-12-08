@@ -323,7 +323,9 @@ private:
           std::lock_guard lock(batch.errorMutex);
           if (i < batch.firstError) {
             batch.firstError = i;
-            batch.failure.swap(error);
+            // std::exception_ptr guarantees only the ADL swap overload, not a
+            // member function, so use std::swap to stay portable.
+            std::swap(batch.failure, error);
           }
         }
       }

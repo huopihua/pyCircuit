@@ -28,10 +28,12 @@ struct Occurrence {
   Occurrence *parent = nullptr;
   StringAttr instanceName;
   ArrayAttr observationOwner;
-  DenseMap<Value, Occurrence *> receivers;
-  DenseMap<Value, ScopedValue> aliases;
+  // These maps default-construct explicitly, so the aggregate needs explicit
+  // member initializers before it can be built with omitted fields.
+  DenseMap<Value, Occurrence *> receivers{};
+  DenseMap<Value, ScopedValue> aliases{};
   IRMapping graph;
-  DenseMap<StringAttr, StringAttr> names;
+  DenseMap<StringAttr, StringAttr> names{};
 };
 
 // Localize storage and graph values in one domain before expanding ordered

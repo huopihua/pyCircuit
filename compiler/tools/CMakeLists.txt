@@ -3,6 +3,7 @@ target_link_libraries(pycircuit-source-unit PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
+  ACIRDebugInfo
   ACIRSourceCompiler
   MLIRArithDialect
   MLIRFuncDialect
@@ -15,6 +16,7 @@ target_link_libraries(pycircuit-link PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
+  ACIRDebugInfo
   HWIRValidation
   GFIRDialect
   GFIRStructured
@@ -31,6 +33,7 @@ target_link_libraries(pycircuit-emit PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
+  ACIRDebugInfo
   HWIRValidation
   GFIRDialect
   ACIRCodegen

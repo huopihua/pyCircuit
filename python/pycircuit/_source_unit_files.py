@@ -29,6 +29,7 @@ class _SourceUnitReceipt:
     body: str
     interface: str
     depfile: str
+    debug: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,7 @@ class _FullSourceUnit:
     body: str
     interface: str
     depfile: str
+    debug: str | None
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -89,7 +91,10 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
     files = value["files"]
     if type(source) is not dict or set(source) != {"package", "path"}:
         raise _PublicationError("source-unit receipt source fields are not closed")
-    if type(files) is not dict or set(files) != {"body", "interface", "depfile"}:
+    if type(files) is not dict or set(files) not in (
+        {"body", "interface", "depfile"},
+        {"body", "interface", "depfile", "debug"},
+    ):
         raise _PublicationError("source-unit receipt file fields are not closed")
 
     expected = _validate_owner(owner)
@@ -104,6 +109,8 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
         "interface": f"{stem}.interface.acir",
         "depfile": f"{stem}.d",
     }
+    if "debug" in files:
+        expected_files["debug"] = f"{stem}.acir.debug.json"
     if files != expected_files:
         raise _PublicationError(
             "source-unit receipt file names do not match source stem"
@@ -114,6 +121,7 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
         body=expected_files["body"],
         interface=expected_files["interface"],
         depfile=expected_files["depfile"],
+        debug=expected_files.get("debug"),
     )
 
 
@@ -157,11 +165,15 @@ def _read_full_source_unit(
         receipt.interface,
         receipt.depfile,
     }
+    if receipt.debug is not None:
+        expected_names.add(receipt.debug)
     actual_names = {entry.name for entry in path.iterdir()}
     if actual_names != expected_names:
         raise _PublicationError("source-unit directory file set is not closed")
     for name in expected_names:
         _require_regular(path / name, filesystem)
+    if receipt.debug is not None:
+        _native_verify.verify_debug_info(path / receipt.debug, "acir")
     # The old artifact's own consistency is what is validated here: its body and
     # header must parse, verify, and carry the owner its receipt declares. A unit
     # built against older dependencies is stale, not corrupt, so nothing here
@@ -177,6 +189,11 @@ def _read_full_source_unit(
         body=_read_text(path / receipt.body, purpose="body"),
         interface=_read_text(path / receipt.interface, purpose="interface"),
         depfile=_read_text(path / receipt.depfile, purpose="depfile"),
+        debug=(
+            _read_text(path / receipt.debug, purpose="debug")
+            if receipt.debug is not None
+            else None
+        ),
     )
 
 

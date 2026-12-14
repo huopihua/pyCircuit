@@ -1,4 +1,5 @@
 #include "Compiler/StructuredLink.h"
+#include "Compiler/DebugInfo.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "Compiler/ArtifactDigest.h"
@@ -48,6 +49,7 @@ struct Options {
   std::optional<std::string> unitOwnerOutput;
   bool verifyOnly = false;
   bool requireFinal = false;
+  bool emitDebugInfo = false;
 };
 
 // Minimal strict JSON string escaping for the private report channels. The
@@ -99,7 +101,7 @@ bool parseOptions(int argc, char **argv, Options &options) {
         arg != "--target" && arg != "--output" &&
         arg != "--entry-owner-out" && arg != "--unit-owner-out" &&
         arg != "--verify-only" &&
-        arg != "--require-final") {
+        arg != "--require-final" && arg != "--emit-debug-info") {
       llvm::errs() << "error: unknown option '" << arg << "'\n";
       return false;
     }
@@ -117,6 +119,14 @@ bool parseOptions(int argc, char **argv, Options &options) {
         return false;
       }
       options.requireFinal = true;
+      continue;
+    }
+    if (arg == "--emit-debug-info") {
+      if (options.emitDebugInfo) {
+        llvm::errs() << "error: duplicate --emit-debug-info\n";
+        return false;
+      }
+      options.emitDebugInfo = true;
       continue;
     }
     if (++i == argc || llvm::StringRef(argv[i]).starts_with("--")) {
@@ -166,7 +176,7 @@ bool parseOptions(int argc, char **argv, Options &options) {
     const bool unit = options.bodies.size() == 1 && options.headers.size() == 1;
     const bool hasUnits = !options.bodies.empty() || !options.headers.empty();
     if (design == unit || (design && hasUnits) || options.target ||
-        options.output || options.top || options.parameters ||
+        options.output || options.top || options.parameters || options.emitDebugInfo ||
         options.resetSemantics || options.execution ||
         (design && options.unitOwnerOutput) || (unit && options.entryOwnerOutput)) {
       llvm::errs() << "error: --verify-only requires either --design with an "
@@ -459,7 +469,8 @@ bool publishNoClobberOutputs(
 mlir::LogicalResult runStructuredLink(const Options &options,
                                       mlir::MLIRContext &context,
                                       std::string &result,
-                                      std::string &manifest) {
+                                      std::string &manifest,
+                                      std::string &debug) {
   llvm::SmallVector<mlir::OwningOpRef<mlir::ModuleOp>> ownedBodies;
   llvm::SmallVector<mlir::OwningOpRef<mlir::ModuleOp>> ownedHeaders;
   llvm::SmallVector<acir::compiler::StructuredLinkUnit> units;
@@ -501,6 +512,12 @@ mlir::LogicalResult runStructuredLink(const Options &options,
       overrides.getDictionary(&context), options.execution.value_or(""));
   if (mlir::failed(program))
     return mlir::failure();
+  if (options.emitDebugInfo) {
+    auto collected = acir::compiler::collectGFIRDebug(**program, emitError);
+    if (mlir::failed(collected))
+      return mlir::failure();
+    debug = std::move(*collected);
+  }
   llvm::raw_string_ostream output(result);
   (*program)->print(output);
   output << '\n';
@@ -520,13 +537,18 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   llvm::interleaveComma(*owners, json, [&](const std::string &owner) {
     json << "{\"source\":" << owner << '}';
   });
-  json << "]}\n";
+  json << ']';
+  if (options.emitDebugInfo)
+    json << ",\"debug\":{\"path\":\"debug.json\",\"sha256\":"
+         << jsonString(acir::compiler::artifactSha256(debug)) << '}';
+  json << "}\n";
   json.flush();
   return mlir::success();
 }
 
 bool publishStructuredDirectory(const Options &options, llvm::StringRef design,
-                                llvm::StringRef manifest) {
+                                llvm::StringRef manifest,
+                                llvm::StringRef debug) {
   std::error_code error;
   if (!std::filesystem::create_directory(*options.output, error) || error) {
     llvm::errs() << "error: structured output must be a fresh directory: "
@@ -540,6 +562,11 @@ bool publishStructuredDirectory(const Options &options, llvm::StringRef design,
   llvm::SmallVector<std::pair<llvm::StringRef, llvm::StringRef>> outputs;
   outputs.emplace_back(designPath.str(), design);
   outputs.emplace_back(manifestPath.str(), manifest);
+  llvm::SmallString<256> debugPath(*options.output);
+  if (options.emitDebugInfo) {
+    llvm::sys::path::append(debugPath, "debug.json");
+    outputs.emplace_back(debugPath.str(), debug);
+  }
   if (publishNoClobberOutputs(outputs))
     return true;
   std::filesystem::remove(*options.output, error);
@@ -553,10 +580,12 @@ struct StructuredManifestExpectation {
   std::string root;
   std::string designHash;
   StructuredSourceOwners owners;
+  std::optional<std::string> debugHash;
 };
 
 mlir::FailureOr<StructuredManifestExpectation>
 readStructuredManifest(llvm::StringRef directory,
+                       mlir::MLIRContext &context,
                        acir::ac::detail::EmitError emitError) {
   std::error_code error;
   std::filesystem::path packagePath(directory.str());
@@ -567,13 +596,14 @@ readStructuredManifest(llvm::StringRef directory,
   for (std::filesystem::directory_iterator it(packagePath, error), end;
        !error && it != end; it.increment(error)) {
     auto name = it->path().filename();
-    if ((name != "gfir.json" && name != "design.gfir.mlir") ||
+    if ((name != "gfir.json" && name != "design.gfir.mlir" &&
+         name != "debug.json") ||
         !std::filesystem::is_regular_file(it->symlink_status(error)) ||
         error)
       return emitError() << "GFIR program file set is not closed";
     ++files;
   }
-  if (error || files != 2)
+  if (error || (files != 2 && files != 3))
     return emitError() << "GFIR program file set is not closed";
 
   llvm::SmallString<256> path(directory);
@@ -590,8 +620,11 @@ readStructuredManifest(llvm::StringRef directory,
   auto root = object ? object->getString("root") : std::nullopt;
   auto design = object ? object->getObject("design") : nullptr;
   auto sources = object ? object->getArray("sources") : nullptr;
+  auto debug = object ? object->getObject("debug") : nullptr;
   auto designPath = design ? design->getString("path") : std::nullopt;
   auto designHash = design ? design->getString("sha256") : std::nullopt;
+  auto debugPath = debug ? debug->getString("path") : std::nullopt;
+  auto debugHash = debug ? debug->getString("sha256") : std::nullopt;
   if (!object || kind != "pycircuit-gfir" || !root ||
       root->empty() || designPath != "design.gfir.mlir" || !designHash || !sources)
     return emitError() << "GFIR.json has an invalid root/design record";
@@ -606,8 +639,21 @@ readStructuredManifest(llvm::StringRef directory,
                        ",\"path\":" + jsonString(*path) + "}").second)
       return emitError() << "GFIR.json has an invalid or repeated source owner";
   }
+  if ((debug && (debug->size() != 2 || debugPath != "debug.json" || !debugHash)) ||
+      bool(debug) != (files == 3))
+    return emitError() << "GFIR.json has an invalid debug descriptor";
+  if (debug) {
+    llvm::SmallString<256> debugFile(directory);
+    llvm::sys::path::append(debugFile, "debug.json");
+    auto input = llvm::MemoryBuffer::getFile(debugFile);
+    if (!input || acir::compiler::artifactSha256((*input)->getBuffer()) != *debugHash ||
+        failed(acir::compiler::validateDebugInfoText(
+            (*input)->getBuffer(), context, emitError, "gfir")))
+      return emitError() << "GFIR debug file does not match gfir.json";
+  }
   return StructuredManifestExpectation{root->str(), designHash->str(),
-                                       std::move(owners)};
+                                       std::move(owners),
+                                       debugHash ? std::optional<std::string>(debugHash->str()) : std::nullopt};
 }
 
 bool looksStructuredPackage(mlir::ModuleOp package) {
@@ -642,7 +688,7 @@ mlir::LogicalResult runVerify(const Options &options,
       llvm::SmallString<256> path(artifactPath);
       llvm::sys::path::append(path, "design.gfir.mlir");
       artifactPath = path.str().str();
-      auto parsed = readStructuredManifest(*options.design, emitError);
+      auto parsed = readStructuredManifest(*options.design, context, emitError);
       if (mlir::failed(parsed))
         return mlir::failure();
       manifest = std::move(*parsed);
@@ -750,7 +796,8 @@ int main(int argc, char **argv) {
 
   std::string design;
   std::string manifest;
-  if (mlir::failed(runStructuredLink(options, context, design, manifest)))
+  std::string debug;
+  if (mlir::failed(runStructuredLink(options, context, design, manifest, debug)))
     return 1;
-  return publishStructuredDirectory(options, design, manifest) ? 0 : 1;
+  return publishStructuredDirectory(options, design, manifest, debug) ? 0 : 1;
 }

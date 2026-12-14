@@ -1,4 +1,5 @@
 #include "SourceUnit.h"
+#include "DebugInfo.h"
 #include "SourceHeaderHelpers.h"
 #include "StructuredSource.h"
 #include "Dialect/ACIR/SourceProvenance.h"
@@ -417,7 +418,8 @@ extractStructuredSourceInterface(ModuleOp body) {
 
 FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
     ModuleOp transport, DictionaryAttr sourceOwner,
-    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError) {
+    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError,
+    bool emitDebug) {
   if (failed(ac::detail::verifySourceOwner(sourceOwner, emitError)))
     return failure();
   OwningOpRef<ModuleOp> body(cast<ModuleOp>(transport->clone()));
@@ -469,6 +471,13 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
         role && role.getValue() == "import_snapshot")
       snapshot->erase();
   }
+  std::optional<std::string> debug;
+  if (emitDebug) {
+    auto collected = collectSourceACIRDebug(*body, sourceOwner, emitError);
+    if (failed(collected))
+      return failure();
+    debug = std::move(*collected);
+  }
   stripStructuredProvenance(*body);
   if (failed(verify(*body)) ||
       failed(verifyStructuredSourceUnit(*body, /*interface=*/false, emitError)))
@@ -480,7 +489,8 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
       failed(verifyStructuredSourceUnit(interface->get(), /*interface=*/true,
                                         emitError)))
     return failure();
-  return SourceUnitArtifacts{std::move(body), std::move(*interface)};
+  return SourceUnitArtifacts{std::move(body), std::move(*interface),
+                             std::move(debug)};
 }
 
 } // namespace acir::compiler

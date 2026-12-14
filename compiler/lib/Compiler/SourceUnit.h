@@ -19,6 +19,7 @@ namespace acir::compiler {
 struct SourceUnitArtifacts {
   mlir::OwningOpRef<mlir::ModuleOp> body;
   mlir::OwningOpRef<mlir::ModuleOp> interface;
+  std::optional<std::string> debug;
 };
 
 // A declaration from the registry's closed builtin catalog.

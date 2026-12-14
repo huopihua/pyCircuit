@@ -28,6 +28,7 @@ llvm::cl::list<std::string> headerPaths("header", llvm::cl::ZeroOrMore);
 llvm::cl::opt<std::string> bodyOutput("body-out", llvm::cl::Required);
 llvm::cl::opt<std::string> interfaceOutput("interface-out", llvm::cl::Required);
 llvm::cl::opt<std::string> depsOutput("deps-out", llvm::cl::init(""));
+llvm::cl::opt<std::string> debugOutput("debug-out", llvm::cl::init(""));
 
 void printNonfatalDiagnostic(const mlir::Diagnostic &diagnostic) {
   llvm::errs() << diagnostic.getLocation() << ": ";
@@ -216,7 +217,7 @@ int main(int argc, char **argv) {
       builder.getNamedAttr("path", builder.getStringAttr(sourcePath)),
   });
   auto result = acir::compiler::compileStructuredPythonSourceUnit(
-      *capture, owner, *registry, emitError);
+      *capture, owner, *registry, emitError, !debugOutput.empty());
   if (mlir::failed(result) || mlir::failed(mlir::verify(*result->body)) ||
       mlir::failed(mlir::verify(*result->interface)))
     return 1;
@@ -228,6 +229,22 @@ int main(int argc, char **argv) {
   if (!depsOutput.empty() &&
       !writeConsumedDependencies(*result->body, owner, depsOutput))
     return 1;
+  if (!debugOutput.empty()) {
+    if (!result->debug) {
+      llvm::errs() << "debug collection did not produce an artifact\n";
+      return 1;
+    }
+    std::error_code error;
+    llvm::ToolOutputFile output(debugOutput, error, llvm::sys::fs::OF_Text);
+    if (error) {
+      llvm::errs() << error.message() << '\n';
+      return 1;
+    }
+    output.os() << *result->debug;
+    if (!closeOutput(output))
+      return 1;
+    output.keep();
+  }
   if (!writeModule(*result->body, bodyOutput) ||
       !writeModule(*result->interface, interfaceOutput))
     return 1;

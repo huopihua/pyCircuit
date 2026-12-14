@@ -98,6 +98,7 @@ def compile_command(
     package_prefix: str = "",
     interface_units: Sequence[str | Path] = (),
     replace: bool = False,
+    emit_debug_info: bool = False,
 ) -> _SourceCompileResult:
     """``pycircuit compile``: one source into one published source unit."""
 
@@ -111,6 +112,7 @@ def compile_command(
         output=output,
         interface_units=tuple(interface_units),
         replace=replace,
+        emit_debug_info=emit_debug_info,
     )
 
 
@@ -185,7 +187,7 @@ def _validate_published_program(
         raise _PublicationError("published program owner does not match")
 
 
-_STRUCTURED_PROGRAM_FILES = ("design.gfir.mlir", "gfir.json")
+_STRUCTURED_PROGRAM_REQUIRED_FILES = ("design.gfir.mlir", "gfir.json")
 _validate_structured_final = functools.partial(
     _validate_published_program, require_final=True
 )
@@ -194,10 +196,21 @@ _validate_structured_final = functools.partial(
 def _check_structured_program_files(path: Path, fs: _PublicationFileSystem) -> None:
     fs.assert_no_symlink_chain(path)
     fs.require_kind(path, "directory")
-    if {entry.name for entry in path.iterdir()} != set(_STRUCTURED_PROGRAM_FILES):
+    names = {entry.name for entry in path.iterdir()}
+    if names not in (
+        set(_STRUCTURED_PROGRAM_REQUIRED_FILES),
+        {*_STRUCTURED_PROGRAM_REQUIRED_FILES, "debug.json"},
+    ):
         raise _PublicationError("GFIR program file set is not closed")
-    for name in _STRUCTURED_PROGRAM_FILES:
+    for name in names:
         fs.require_kind(path / name, "file")
+
+
+def _structured_program_files(path: Path) -> tuple[str, ...]:
+    names = [*_STRUCTURED_PROGRAM_REQUIRED_FILES]
+    if (path / "debug.json").is_file():
+        names.append("debug.json")
+    return tuple(names)
 
 
 def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> None:
@@ -302,7 +315,7 @@ def _link_from_gfir(
         def capture(path: Path) -> None:
             _check_structured_program_files(path, fs)
             snapshot.mkdir()
-            for name in _STRUCTURED_PROGRAM_FILES:
+            for name in _structured_program_files(path):
                 (snapshot / name).write_bytes(_read_stable_file_bytes(path / name))
 
         with _publication_lock_set(
@@ -341,6 +354,7 @@ def _link_structured(
     parameters: str | Path | None,
     replace: bool,
     filesystem: _PublicationFileSystem | None,
+    emit_debug_info: bool = False,
 ) -> _PublicationResult:
     """Publish one closed ACIR unit set as a GFIR directory or final HWIR file."""
 
@@ -414,6 +428,8 @@ def _link_structured(
                 command += ["--body", str(body), "--header", str(header)]
             program = scratch / "gfir"
             command += ["--top", top, "--output", str(program)]
+            if emit_debug_info:
+                command += ["--emit-debug-info"]
             completed = subprocess.run(
                 command, text=True, capture_output=True, check=False
             )
@@ -428,7 +444,7 @@ def _link_structured(
                 )
 
             def build(stage: Path) -> None:
-                for name in _STRUCTURED_PROGRAM_FILES:
+                for name in _structured_program_files(program):
                     shutil.copyfile(program / name, stage / name)
 
             return _publish_directory(
@@ -457,6 +473,7 @@ def link_command(
     verify_only: bool = False,
     replace: bool = False,
     filesystem: _PublicationFileSystem | None = None,
+    emit_debug_info: bool = False,
 ) -> _PublicationResult:
     """``pycircuit link``: one closed unit set into one published program.
 
@@ -466,6 +483,8 @@ def link_command(
 
     if execution not in (None, "timing", "functional"):
         raise _DriverError("execution requires timing or functional")
+    if emit_debug_info and (from_gfir is not None or target != "gfir"):
+        raise _DriverError("--emit-debug-info requires a fresh --target gfir link")
     if from_gfir is not None:
         if (
             units
@@ -501,4 +520,5 @@ def link_command(
         parameters=parameters,
         replace=replace,
         filesystem=filesystem,
+        emit_debug_info=emit_debug_info,
     )

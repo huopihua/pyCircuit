@@ -101,6 +101,15 @@ def _run(
         raise _PublicationError(f"{what} failed native verification: {detail}")
 
 
+def verify_debug_info(path: Path, stage: str) -> None:
+    if stage not in {"acir", "gfir", "hwir"}:
+        raise _PublicationError("debug verification stage is invalid")
+    _run(
+        [str(native_helper("emit")), "--verify-debug-info", str(path), stage],
+        "debug info",
+    )
+
+
 def verify_program_owner(
     path: Path, *, require_final: bool = False
 ) -> dict[str, object]:

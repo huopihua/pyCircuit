@@ -6,6 +6,7 @@
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
+#include "Compiler/DebugInfo.h"
 #include "Compiler/FinalVerilogSourceParts.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
@@ -259,7 +260,19 @@ int main(int argc, char **argv) {
         "{0}\n", llvm::json::Value(llvm::json::Object{{"path", path}}));
     return 0;
   }
-  StringRef target, format = "json", rtlMode = "managed", inputStage, cppEntry;
+  if (argc == 4 && llvm::StringRef(argv[1]) == "--verify-debug-info") {
+    auto buffer = llvm::MemoryBuffer::getFile(argv[2]);
+    if (!buffer) {
+      emitError() << "cannot read debug info";
+      return 1;
+    }
+    return failed(acir::compiler::validateDebugInfoText(
+               (*buffer)->getBuffer(), context, emitError, argv[3]))
+               ? 1
+               : 0;
+  }
+  StringRef target, format = "json", rtlMode = "managed", inputStage, cppEntry,
+            emitDebugInfo;
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
@@ -277,6 +290,8 @@ int main(int argc, char **argv) {
       cppEntry = argv[i + 1];
     else if (option == "--input-stage" && inputStage.empty())
       inputStage = argv[i + 1];
+    else if (option == "--emit-debug-info" && emitDebugInfo.empty())
+      emitDebugInfo = argv[i + 1];
     else
       optionsValid = false;
   }
@@ -285,6 +300,8 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
+      (!emitDebugInfo.empty() && emitDebugInfo != "true") ||
+      (!emitDebugInfo.empty() && !inputStage.empty()) ||
       (!cppEntry.empty() && (inputStage != "gfir" ||
                              (cppEntry != "known-pure" &&
                               cppEntry != "observed-replay"))) ||
@@ -306,6 +323,13 @@ int main(int argc, char **argv) {
   acir::ac::HardwareAnalysis analysis(*package);
   if (failed(analysis.verify()))
     return 1;
+  std::optional<std::string> debugInfo;
+  if (!emitDebugInfo.empty()) {
+    auto collected = acir::compiler::collectHWIRDebug(*package, emitError);
+    if (failed(collected))
+      return 1;
+    debugInfo = std::move(*collected);
+  }
   if (format == "source") {
     std::string text;
     llvm::raw_string_ostream stream(text);
@@ -338,6 +362,8 @@ int main(int argc, char **argv) {
                                     "@\"" + logicalCallee.getValue().str() + "\""},
                                    {"arguments", std::move(arguments)}}},
       {"entry_source", sourceOwner(root.getSourceOwner())}};
+  if (debugInfo)
+    result["debug_info"] = *debugInfo;
   auto resetPolicy = acir::ac::getHardwareResetSemantics(*package);
   if (failed(resetPolicy))
     return 1;

@@ -220,6 +220,8 @@ def _target_files(payload: dict, target: str):
     for row in payload["source_maps"]:
         add(row["path"], row["text"], "source-map")
         group(row["source"]).append(row["path"])
+    if "debug_info" in payload:
+        add("debug.json", payload["debug_info"], "debug")
     add(
         "CMakeLists.txt",
         _cmake(
@@ -263,6 +265,7 @@ def emit_command(
     output: str | Path,
     replace: bool = False,
     rtl_mode: str = "managed",
+    emit_debug_info: bool = False,
 ):
     if target not in {"cpp", "verilog"}:
         raise _DriverError("emit target must be cpp or verilog")
@@ -316,7 +319,8 @@ def emit_command(
             # locations a stable name. Explicit source locations stay intact.
             emitted = subprocess.run(
                 [str(helper), "-", "--target", target]
-                + (["--rtl-mode", rtl_mode] if target == "verilog" else []),
+                + (["--rtl-mode", rtl_mode] if target == "verilog" else [])
+                + (["--emit-debug-info", "true"] if emit_debug_info else []),
                 input=snapshot,
                 capture_output=True,
                 check=False,

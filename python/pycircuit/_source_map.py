@@ -19,6 +19,11 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
     contents = dict(snapshot.files)
     roles = {row["path"]: row["role"] for row in receipt["files"]}
     expected_maps = {name for name, role in roles.items() if role == "source-map"}
+    debug_files = [name for name, role in roles.items() if role == "debug"]
+    if debug_files:
+        from ._native_verify import verify_debug_info
+
+        verify_debug_info(path / debug_files[0], "hwir")
     found_maps = set()
     for group in receipt["source_groups"]:
         maps = [name for name in group["files"] if roles[name] == "source-map"]

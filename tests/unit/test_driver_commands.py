@@ -103,6 +103,12 @@ write_artifacts()
 write_deps([])
 """
 
+_COMPILE_DEBUG = """\
+write_artifacts()
+write_deps([])
+open(value("--debug-out"), "w", encoding="utf-8").write("canonical debug\\n")
+"""
+
 _COMPILE_CONSUMES_TYPES = """\
 write_artifacts()
 write_deps([{"package": "demo", "path": "types.py"}])
@@ -530,6 +536,81 @@ def test_compile_publishes_exactly_the_four_documented_files(
         ".types.pycircuit-publication",
         "types",
     ]
+
+
+def test_compile_debug_is_opt_in_and_registered_in_the_unit_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, units = _workspace(tmp_path)
+    (root / "types.py").write_text(DECLARATION, encoding="utf-8")
+    monkeypatch.setenv(
+        "PYCIRCUIT_SOURCE_COMPILER",
+        str(_fake_compiler(tmp_path, _COMPILE_DEBUG)),
+    )
+    verified: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        _native_verify,
+        "verify_debug_info",
+        lambda path, stage: verified.append((path, stage)),
+    )
+
+    cli = _cli(
+        "compile",
+        "-c",
+        str(root / "types.py"),
+        "--source-root",
+        str(root),
+        "--package-prefix",
+        "demo",
+        "-o",
+        str(units / "types"),
+        "--emit-debug-info",
+    )
+
+    assert cli.code == 0, cli.stderr
+    unit = units / "types"
+    assert (unit / "types.acir.debug.json").read_text(encoding="utf-8") == (
+        "canonical debug\n"
+    )
+    receipt = json.loads((unit / "unit.json").read_text(encoding="utf-8"))
+    assert receipt["files"]["debug"] == "types.acir.debug.json"
+    assert verified
+    assert all(path.name == "types.acir.debug.json" for path, _stage in verified)
+    assert all(stage == "acir" for _path, stage in verified)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        (
+            "link",
+            "unit",
+            "--top",
+            "demo.Top",
+            "-o",
+            "final.ac",
+            "--emit-debug-info",
+        ),
+        (
+            "link",
+            "--from-gfir",
+            "snapshot",
+            "--target",
+            "final",
+            "-o",
+            "final.ac",
+            "--emit-debug-info",
+        ),
+    ],
+)
+def test_link_debug_option_requires_a_fresh_gfir_link(
+    arguments: tuple[str, ...],
+) -> None:
+    cli = _cli(*arguments)
+
+    assert cli.code == 2
+    assert cli.argparse_exit
+    assert "--emit-debug-info requires --target gfir" in cli.stderr
 
 
 def test_compile_receipt_follows_the_source_file_stem(

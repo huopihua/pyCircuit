@@ -31,6 +31,7 @@ _GENERATED_ROLES = {
     "rtl",
     "runtime-glue",
     "source-map",
+    "debug",
 }
 
 
@@ -279,6 +280,12 @@ def _generated_receipt(
                 )
             path_spellings[normalized] = prefix
 
+    debug_files = [path for path, role in files if role == "debug"]
+    if len(debug_files) > 1 or (debug_files and debug_files != ["debug.json"]):
+        raise _PublicationError(
+            "generated bundle may contain only one debug file named debug.json"
+        )
+
     # Reserve the receipt path too: no emitted file or directory may alias it.
     reserved_receipt = ("generated.json",)
     normalized_receipt = _normalized_path_parts(Path(*reserved_receipt))
@@ -314,6 +321,8 @@ def _generated_receipt(
             path, _components, _encoded = _relative_file_path(raw_path)
             if path not in declared:
                 raise _PublicationError(f"source group file is not declared: {path}")
+            if path in debug_files:
+                raise _PublicationError("debug file cannot belong to a source group")
             if path in local_files or path in grouped_files:
                 raise _PublicationError(
                     f"generated file belongs to multiple source-group entries: {path}"

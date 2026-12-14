@@ -37,6 +37,16 @@ target_include_directories(ACIRSourceCompiler PUBLIC
   "$<INSTALL_INTERFACE:include>"
 )
 
+add_acir_library(ACIRDebugInfo SOURCES
+  DebugInfo.cpp
+  LINK_LIBRARIES ACIRDialect MLIRParser
+)
+target_include_directories(ACIRDebugInfo PUBLIC
+  "$<BUILD_INTERFACE:${PYCIRCUIT_SOURCE_DIR}/lib>"
+  "$<INSTALL_INTERFACE:include>"
+)
+target_link_libraries(ACIRSourceCompiler PUBLIC ACIRDebugInfo)
+
 add_acir_library(ACIRCodegen SOURCES
   BehavioralEmitCpp.cpp
   FinalCppNames.cpp

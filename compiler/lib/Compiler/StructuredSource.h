@@ -12,7 +12,8 @@ void stripStructuredProvenance(mlir::ModuleOp module);
 // Source ACIR directly instead of producing and normalizing legacy source ACIR.
 mlir::FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
     mlir::ModuleOp transport, mlir::DictionaryAttr sourceOwner,
-    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError);
+    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError,
+    bool emitDebug = false);
 
 // Derive a unit's published interface from its implementation body. The
 // producer publishes this result and the linker recomputes it to reject a

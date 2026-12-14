@@ -1,7 +1,7 @@
 """Private single-source compile orchestration.
 
 One call compiles exactly one Python source with explicitly supplied managed
-interface units and atomically publishes the four-file source unit:
+interface units and atomically publishes the source unit:
 
     <stem>.acir  <stem>.interface.acir  <stem>.d  unit.json
 
@@ -133,17 +133,22 @@ def _depfile_text(target: Path, prerequisites: Sequence[Path]) -> str:
     return f"{_make_escape(str(target))}: {body}\n"
 
 
-def _receipt_text(*, package: str, source_path: str, stem: str) -> str:
+def _receipt_text(
+    *, package: str, source_path: str, stem: str, emit_debug_info: bool
+) -> str:
+    files = {
+        "body": f"{stem}.acir",
+        "interface": f"{stem}.interface.acir",
+        "depfile": f"{stem}.d",
+    }
+    if emit_debug_info:
+        files["debug"] = f"{stem}.acir.debug.json"
     return (
         json.dumps(
             {
                 "kind": "pycircuit-acir-unit",
                 "source": {"package": package, "path": source_path},
-                "files": {
-                    "body": f"{stem}.acir",
-                    "interface": f"{stem}.interface.acir",
-                    "depfile": f"{stem}.d",
-                },
+                "files": files,
             },
             indent=2,
         )
@@ -162,6 +167,7 @@ def _compile_source_unit(
     replace: bool = False,
     cancelled: Callable[[str], bool] | None = None,
     filesystem: _PublicationFileSystem | None = None,
+    emit_debug_info: bool = False,
 ) -> _SourceCompileResult:
     """Compile one source and atomically publish its source-unit directory."""
 
@@ -235,6 +241,7 @@ def _compile_source_unit(
             body_path = scratch / f"{stem}.acir.tmp"
             interface_path = scratch / f"{stem}.interface.acir.tmp"
             deps_path = scratch / "consumed.json"
+            debug_path = scratch / f"{stem}.acir.debug.json"
             command = [
                 str(compiler),
                 "--capture",
@@ -250,6 +257,8 @@ def _compile_source_unit(
                 "--deps-out",
                 str(deps_path),
             ]
+            if emit_debug_info:
+                command += ["--debug-out", str(debug_path)]
             for header_path in header_paths:
                 command.extend(("--header", str(header_path)))
             completed = subprocess.run(
@@ -265,6 +274,10 @@ def _compile_source_unit(
             if not body_path.is_file() or not interface_path.is_file():
                 raise _PublicationError(
                     "native source compiler did not produce both artifacts"
+                )
+            if emit_debug_info and not debug_path.is_file():
+                raise _PublicationError(
+                    "native source compiler did not produce debug info"
                 )
 
             prerequisites: list[Path] = [captured.path]
@@ -283,7 +296,13 @@ def _compile_source_unit(
             interface_text = interface_path.read_text(encoding="utf-8")
             depfile_text = _depfile_text(destination / f"{stem}.acir", prerequisites)
             receipt_text = _receipt_text(
-                package=package, source_path=relative, stem=stem
+                package=package,
+                source_path=relative,
+                stem=stem,
+                emit_debug_info=emit_debug_info,
+            )
+            debug_text = (
+                debug_path.read_text(encoding="utf-8") if emit_debug_info else None
             )
 
             def build(stage: Path) -> None:
@@ -292,6 +311,10 @@ def _compile_source_unit(
                     interface_text, encoding="utf-8"
                 )
                 (stage / f"{stem}.d").write_text(depfile_text, encoding="utf-8")
+                if debug_text is not None:
+                    (stage / f"{stem}.acir.debug.json").write_text(
+                        debug_text, encoding="utf-8"
+                    )
                 (stage / "unit.json").write_text(receipt_text, encoding="utf-8")
 
             result = _publish_artifact(

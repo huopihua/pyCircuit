@@ -191,6 +191,81 @@ def test_valid_receipt_accepts_header_only_group_and_preserves_snapshot_bytes(
     assert dict(snapshot.files)["a.data"] == b"header bytes"
 
 
+def test_debug_role_is_a_single_sidecar_outside_source_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "generated"
+    source_map = json.dumps(
+        {
+            "kind": "pycircuit-source-map",
+            "source": {"package": "demo", "path": "root.py"},
+            "generated_files": ["a.data", "b.data"],
+            "origins": [],
+        },
+        separators=(",", ":"),
+    ).encode()
+    files = {
+        **FILE_BYTES,
+        "f.data": source_map,
+        "debug.json": b"canonical debug\n",
+    }
+    roles = {**FILE_ROLES, "debug.json": "debug"}
+    receipt = _receipt(
+        files=roles,
+        source_groups=[
+            {
+                "source": {"package": "demo", "path": "root.py"},
+                "files": ["a.data", "b.data", "f.data"],
+            }
+        ],
+    )
+    _write_bundle(destination, receipt=receipt, files=files)
+    verified: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        "pycircuit._native_verify.verify_debug_info",
+        lambda path, stage: verified.append((path, stage)),
+    )
+
+    generated_bundle._validate_generated_bundle(destination, OWNER)
+    from pycircuit._source_map import _validate_emitted_bundle
+
+    monkeypatch.setattr(
+        "pycircuit._source_map.subprocess.run",
+        lambda *args, **kwargs: type(
+            "Completed",
+            (),
+            {
+                "returncode": 0,
+                "stdout": '{"path":"f.data"}\n',
+                "stderr": "",
+            },
+        )(),
+    )
+    _validate_emitted_bundle(destination, OWNER)
+
+    assert verified == [(destination / "debug.json", "hwir")]
+    assert all("debug.json" not in group["files"] for group in receipt["source_groups"])
+
+
+@pytest.mark.parametrize(
+    ("path", "grouped"),
+    [("other.json", False), ("debug.json", True)],
+)
+def test_debug_role_rejects_wrong_name_or_source_group_membership(
+    tmp_path: Path, path: str, grouped: bool
+) -> None:
+    destination = tmp_path / "generated"
+    files = {**FILE_BYTES, path: b"debug\n"}
+    roles = {**FILE_ROLES, path: "debug"}
+    receipt = _receipt(files=roles)
+    if grouped:
+        receipt["source_groups"][0]["files"].append(path)  # type: ignore[index]
+    _write_bundle(destination, receipt=receipt, files=files)
+
+    with pytest.raises(_PublicationError, match="debug"):
+        _validate_generated_bundle(destination, OWNER)
+
+
 def test_malformed_entry_argument_kind_fails_closed(
     tmp_path: Path,
 ) -> None:

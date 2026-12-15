@@ -3420,8 +3420,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               continue;
             }
           }
-          return error() << "the initial Source ACIR Rule slice accepts expression "
-                            "statements only for log/report";
+          return mlir::emitError(statement.location(b.getContext(), source.path))
+                   << "the initial Source ACIR Rule slice accepts expression "
+                      "statements only for log/report";
         }
         if (statement.kind() == "If") {
           if (failed(emitRuleIf(statement, inside, values, locals)))
@@ -4010,7 +4011,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         tableAllocation(statement))
       continue;
     if (moduleReturned)
-      return error() << "Source ACIR module return must be the final statement";
+      return mlir::emitError(statement.location(b.getContext(), source.path))
+             << "Source ACIR module return must be the final statement";
     if (statement.kind() == "If" || statement.kind() == "Match" ||
         statement.kind() == "For") {
       if (failed(emitOrdinaryModuleStatement(i)))
@@ -4292,8 +4294,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                         "other module expression statements are not in the "
                         "initial frontend slice";
     }
-    return error() << "unsupported Source ACIR module statement '" << statement.kind()
-                   << "'";
+    return mlir::emitError(statement.location(b.getContext(), source.path))
+           << "unsupported Source ACIR module statement '" << statement.kind() << "'";
   }
   if (!moduleReturned && !decl.outputs.empty())
     return error() << "Source ACIR module requires a final return for declared outputs";

@@ -1144,7 +1144,7 @@ FailureOr<Value> Importer::boundary(Value value, const Port &destination,
   auto info = valueInfo(value);
   if (destination.sourceKind && info.sourceKind &&
       destination.sourceKind != info.sourceKind)
-    return error()
+    return mlir::emitError(node.location(b.getContext(), source.path))
            << "source Boolean and Integer kinds cannot be implicitly converted";
   auto equivalent = equivalentBoundaryTypes(value.getType(), destination.type,
                                             at.getBlock()->getParentOp());
@@ -2270,6 +2270,11 @@ LogicalResult Importer::stageEnums() {
 FailureOr<ac::StaticExprAttr>
 Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
                      const llvm::StringMap<Value> *locals, bool recordSource) {
+  // Source-scoped diagnostics reuse the node's authored location so capture-time
+  // rejects point at the offending Python expression, not the transport file.
+  auto errorAt = [&] {
+    return mlir::emitError(node.location(b.getContext(), source.path));
+  };
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};
@@ -2288,7 +2293,7 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
       auto integer = dyn_cast_or_null<ac::MathIntAttr>(facts.closedSourceConstant);
       if (!integer || facts.sourceKind != ac::detail::ValueKind::Integer ||
           fixedValues.contains(value))
-        return error() << "a range bound requires a closed Integer value";
+        return errorAt() << "a range bound requires a closed Integer value";
       auto literal = b.getDictionaryAttr({
           b.getNamedAttr("kind", b.getStringAttr("integer")),
           b.getNamedAttr("value", integer)});
@@ -2301,7 +2306,7 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
                                ? staticValue(b, node.get("value"), error)
                                : sourceConstant(node);
     if (!value)
-      return error() << "static literal must be bool or integer";
+      return errorAt() << "static literal must be bool or integer";
     NamedAttribute field = b.getNamedAttr("value", value);
     return wrap("literal", ArrayRef<NamedAttribute>{field});
   }
@@ -2325,7 +2330,7 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
                        : form == "BitXor" ? "xor_bits"
                                           : StringRef();
     if (opcode.empty())
-      return error() << "unsupported static binary operator";
+      return errorAt() << "unsupported static binary operator";
     auto lhs = staticExpr(node.child("left"), ownerSymbol, locals, recordSource);
     auto rhs = staticExpr(node.child("right"), ownerSymbol, locals, recordSource);
     if (failed(lhs) || failed(rhs))
@@ -2335,7 +2340,7 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
         b.getNamedAttr("lhs", *lhs), b.getNamedAttr("rhs", *rhs)};
     return wrap("binary", fields);
   }
-  return error() << "unsupported static expression '" << node.kind() << "'";
+  return errorAt() << "unsupported static expression '" << node.kind() << "'";
 }
 
 FailureOr<Type> Importer::portType(const AstNode &node,
@@ -2412,7 +2417,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     return bits(1, node, ownerSymbol);
   if (node.kind() != "Subscript" || node.child("value").kind() != "Name" ||
       node.child("value").string("id") != "Annotated")
-    return error() << "ports require bool or Annotated[int, range(1 << WIDTH)]";
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "ports require bool or Annotated[int, range(1 << WIDTH)]";
   AstNode tuple = node.child("slice");
   if (tuple.kind() != "Tuple" || tuple.array("elts").size() != 2 ||
       tuple.item("elts", 0).kind() != "Name" ||

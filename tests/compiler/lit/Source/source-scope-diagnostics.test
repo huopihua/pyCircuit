@@ -1,0 +1,4 @@
+# Capture-time rejects must report the offending Python expression's location,
+# not the private transport file. Regression guard for the source-scoped
+# diagnostic fixes.
+# RUN: %python %S/Inputs/source-scope-diagnostics.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

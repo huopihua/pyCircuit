@@ -92,13 +92,19 @@ def site(text, expression):
     return line, column
 
 
-def refused_on_expression(name, text, expression, message):
+def refused_on_expression(name, text, expression, message, column_adjustment=0):
     line, column = site(text, expression)
+    column += column_adjustment
     expected = (
         "pycircuit compile: native source compiler rejected the source: "
         f'loc("{name}.py":{line}:{column}): error: {message}\n'
     )
     record, _ = compile_variant(name, text, False)
+    # Negative guards make the failure mode explicit: accepting only the error
+    # text would let the diagnostic regress to the private capture transport or
+    # to a nearby AST node while this test still appeared to pass.
+    assert ".transport.mlir" not in record.stderr, record
+    assert f'loc("{name}.py":1:1)' not in record.stderr, record
     assert record.stderr == expected, record
     return record
 
@@ -148,7 +154,71 @@ def case_return_not_final():
         "Source ACIR module return must be the final statement")
 
 
+def case_static_binary_operator():
+    text = (
+        "import pycircuit as ac\n"
+        "\n"
+        "\n"
+        "@ac.module\n"
+        "def Bad(value: ac.bits[8 / 2]) -> ac.u8:\n"
+        "    return value\n"
+    )
+    refused_on_expression(
+        "static_binary_operator", text, "8 / 2",
+        "unsupported static binary operator")
+
+
+def case_port_type():
+    text = (
+        "import pycircuit as ac\n"
+        "\n"
+        "\n"
+        "@ac.module\n"
+        "def Bad(value: int) -> ac.u8:\n"
+        "    return value\n"
+    )
+    refused_on_expression(
+        "port_type", text, "int",
+        "ports require bool or Annotated[int, range(1 << WIDTH)]")
+
+
+def case_rule_expression_statement():
+    text = (
+        "import pycircuit as ac\n"
+        "\n"
+        "\n"
+        "@ac.module\n"
+        "def Bad(value: ac.u8) -> ac.u8:\n"
+        "    @ac.rule\n"
+        "    def inspect():\n"
+        "        missing(value)\n"
+        "    return value\n"
+    )
+    refused_on_expression(
+        "rule_expression_statement", text, "missing(value)",
+        "the initial Source ACIR Rule slice accepts expression statements only for log/report")
+
+
+def case_boundary_actual():
+    text = (
+        "import pycircuit as ac\n"
+        "from typing import Annotated\n"
+        "\n"
+        "\n"
+        "@ac.module\n"
+        "def Bad(payload: bool) -> Annotated[int, range(1 << 1)]:\n"
+        "    return payload\n"
+    )
+    refused_on_expression(
+        "boundary_actual", text, "payload\n",
+        "source Boolean and Integer kinds cannot be implicitly converted")
+
+
 case_static_literal()
+case_static_binary_operator()
+case_port_type()
+case_rule_expression_statement()
+case_boundary_actual()
 case_module_statement()
 case_return_not_final()
 print("source-scope diagnostics: all capture-time rejects report authored locations")

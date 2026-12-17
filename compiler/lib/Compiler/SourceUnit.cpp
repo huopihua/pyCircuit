@@ -1,4 +1,5 @@
 #include "SourceUnit.h"
+#include "ArtifactDigest.h"
 #include "DebugInfo.h"
 #include "SourceHeaderHelpers.h"
 #include "StructuredSource.h"
@@ -473,10 +474,20 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   }
   std::optional<std::string> debug;
   if (emitDebug) {
+    uint64_t operationID = 0;
+    body->walk<WalkOrder::PreOrder>([&](Operation *operation) {
+      operation->setAttr(
+          "ac.debug_operation_id",
+          IntegerAttr::get(IntegerType::get(body->getContext(), 64),
+                           operationID++));
+    });
     auto collected = collectSourceACIRDebug(*body, sourceOwner, emitError);
     if (failed(collected))
       return failure();
     debug = std::move(*collected);
+    (*body)->setAttr("ac.debug_sha256",
+                     StringAttr::get(body->getContext(),
+                                     artifactSha256(*debug)));
   }
   stripStructuredProvenance(*body);
   if (failed(verify(*body)) ||

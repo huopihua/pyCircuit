@@ -307,6 +307,8 @@ public:
       auto declarations = materializeStructuredResource(source, package);
       if (failed(declarations))
         return failure();
+      for (Operation *generated : *declarations)
+        attachDebugOrigin(source, *generated);
       return insertPrefixes(*declarations, destination, declarations->back());
     }
 
@@ -318,6 +320,7 @@ public:
 
     OperationState state(source.getLoc(), OperationName(target, context));
     NamedAttrList attrs(source.getAttrs());
+    attachDebugOrigin(source, attrs);
     if (!source.hasAttr("ac.verification_observer"))
       attrs.erase("ac.origin");
     if (!isa<ac::SourceRegisterOp, ac::SourceExplicitMemoryOp>(source))
@@ -376,6 +379,8 @@ public:
             materializeStructuredResourceCall(call, *receiver, package);
         if (failed(operations))
           return failure();
+        for (Operation *generated : *operations)
+          attachDebugOrigin(source, *generated);
         Operation *copy = operations->back();
         for (auto [oldResult, newResult] :
              llvm::zip(source.getResults(), copy->getResults()))
@@ -432,6 +437,34 @@ public:
   }
 
 private:
+  void attachDebugOrigin(Operation &source, NamedAttrList &attrs) {
+    auto id = attrs.erase("ac.debug_operation_id");
+    if (!id)
+      return;
+    DictionaryAttr owner;
+    if (auto module = dyn_cast<ac::SourceModuleOp>(source))
+      owner = module.getSourceOwnerAttr();
+    else if (auto module = source.getParentOfType<ac::SourceModuleOp>())
+      owner = module.getSourceOwnerAttr();
+    if (!owner)
+      owner = source.getParentOfType<ModuleOp>()
+                  ->getAttrOfType<DictionaryAttr>("ac.source_owner");
+    if (!owner)
+      return;
+    Builder builder(context);
+    attrs.set(
+        "ac.debug_origins",
+        builder.getArrayAttr({builder.getDictionaryAttr(
+            {builder.getNamedAttr("operation_id", id),
+             builder.getNamedAttr("owner", owner)})}));
+  }
+
+  void attachDebugOrigin(Operation &source, Operation &target) {
+    NamedAttrList attrs(target.getAttrs());
+    attachDebugOrigin(source, attrs);
+    target.setAttrs(attrs.getDictionary(context));
+  }
+
   FailureOr<SmallVector<Value>> callCaptures(ac::SourceCallOp call) {
     auto interface = call.getInterfaceAttr();
     if (!interface)
@@ -638,6 +671,7 @@ private:
         state.addTypes(type);
         state.addAttribute("field", raw);
         chain.push_back(Operation::create(state));
+        attachDebugOrigin(*load, *chain.back());
       }
     }
     if (!load.getIndices().empty()) {
@@ -650,6 +684,7 @@ private:
       state.addTypes({table.getElementType(), ac::BitsType::get(
           context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(1)))});
       chain.push_back(Operation::create(state));
+      attachDebugOrigin(*load, *chain.back());
     }
     return insertPrefixes(chain, destination, chain.back());
   }

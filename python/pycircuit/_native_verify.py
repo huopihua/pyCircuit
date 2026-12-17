@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,32 @@ _HELPERS: dict[str, tuple[str, str]] = {
 }
 # Private pycircuit-link status; not exposed as a pycircuit CLI exit code.
 _SOURCE_UNIT_OWNER_MISMATCH_EXIT = 3
+
+# MLIR renders a FileLineColLoc/FileLineColRange as
+# ``loc("path.py":line:column ...)``.  That spelling is useful in IR, but most
+# terminals and IDEs only recognize the conventional
+# ``path.py:line:column:`` diagnostic prefix.  Source paths are logical owner
+# paths (rather than machine-specific absolute paths), so preserve the path and
+# only adapt the location syntax at the public CLI boundary.
+_PYTHON_MLIR_LOCATION = re.compile(
+    r'loc\(("(?:[^"\\]|\\.)*\.py"):(\d+):(\d+)'
+    r'(?:\s+to\s+(?::(\d+)|(?:(\d+):(\d+))))?\)'
+)
+
+
+def _public_source_locations(detail: str) -> str:
+    """Render Python MLIR locations in editor-recognized diagnostic form."""
+
+    def replace(match: re.Match[str]) -> str:
+        try:
+            path = json.loads(match.group(1))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return match.group(0)
+        if type(path) is not str:
+            return match.group(0)
+        return f"{path}:{match.group(2)}:{match.group(3)}"
+
+    return _PYTHON_MLIR_LOCATION.sub(replace, detail)
 
 
 def native_helper(kind: str) -> Path:
@@ -48,7 +75,10 @@ def native_helper(kind: str) -> Path:
 
 
 def _native_failure_detail(
-    completed: subprocess.CompletedProcess, *, fold: bool = False
+    completed: subprocess.CompletedProcess,
+    *,
+    fold: bool = False,
+    public_source_locations: bool = False,
 ) -> str:
     """Describe a failed native tool invocation.
 
@@ -62,6 +92,8 @@ def _native_failure_detail(
     detail = completed.stderr.strip() or completed.stdout.strip()
     if isinstance(detail, bytes):
         detail = detail.decode("utf-8", errors="replace")
+    if public_source_locations:
+        detail = _public_source_locations(detail)
     return " ".join(detail.split()) if fold else detail
 
 

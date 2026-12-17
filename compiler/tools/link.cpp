@@ -38,6 +38,7 @@ namespace {
 struct Options {
   std::vector<std::string> bodies;
   std::vector<std::string> headers;
+  std::vector<std::string> debugInputs;
   std::optional<std::string> top;
   std::optional<std::string> parameters;
   std::optional<std::string> resetSemantics;
@@ -95,7 +96,8 @@ bool setOnce(std::optional<std::string> &slot, llvm::StringRef value,
 bool parseOptions(int argc, char **argv, Options &options) {
   for (int i = 1; i < argc; ++i) {
     llvm::StringRef arg(argv[i]);
-    if (arg != "--body" && arg != "--header" && arg != "--top" &&
+    if (arg != "--body" && arg != "--header" && arg != "--debug" &&
+        arg != "--top" &&
         arg != "--parameters" && arg != "--reset-semantics" && arg != "--execution" &&
         arg != "--design" &&
         arg != "--target" && arg != "--output" &&
@@ -138,6 +140,8 @@ bool parseOptions(int argc, char **argv, Options &options) {
       options.bodies.push_back(value.str());
     else if (arg == "--header")
       options.headers.push_back(value.str());
+    else if (arg == "--debug")
+      options.debugInputs.push_back(value.str());
     else if (arg == "--top") {
       if (!setOnce(options.top, value, arg))
         return false;
@@ -174,7 +178,8 @@ bool parseOptions(int argc, char **argv, Options &options) {
   if (options.verifyOnly) {
     const bool design = options.design.has_value();
     const bool unit = options.bodies.size() == 1 && options.headers.size() == 1;
-    const bool hasUnits = !options.bodies.empty() || !options.headers.empty();
+    const bool hasUnits = !options.bodies.empty() || !options.headers.empty() ||
+                          !options.debugInputs.empty();
     if (design == unit || (design && hasUnits) || options.target ||
         options.output || options.top || options.parameters || options.emitDebugInfo ||
         options.resetSemantics || options.execution ||
@@ -188,11 +193,15 @@ bool parseOptions(int argc, char **argv, Options &options) {
   }
 
   if (options.bodies.empty() || options.bodies.size() != options.headers.size() ||
+      (options.emitDebugInfo &&
+       options.debugInputs.size() != options.bodies.size()) ||
+      (!options.emitDebugInfo && !options.debugInputs.empty()) ||
       !options.top || !options.output || options.design ||
       options.entryOwnerOutput || options.unitOwnerOutput ||
       (options.target && *options.target != "final")) {
     llvm::errs() << "error: structured link requires matching nonempty "
-                    "--body/--header pairs, --top and --output; "
+                    "--body/--header pairs (and matching --debug inputs when "
+                    "--emit-debug-info is set), --top and --output; "
                     "--target may only be final\n";
     return false;
   }
@@ -489,6 +498,19 @@ mlir::LogicalResult runStructuredLink(const Options &options,
     }
     ownedBodies.push_back(std::move(body));
     ownedHeaders.push_back(std::move(header));
+    if (options.emitDebugInfo) {
+      auto input = llvm::MemoryBuffer::getFile(options.debugInputs[i]);
+      auto owner = (*ownedBodies.back())
+                       ->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+      if (!input || !owner ||
+          mlir::failed(acir::compiler::validateSourceACIRDebugAgainstUnit(
+              (*input)->getBuffer(), *ownedBodies.back(), owner,
+              [&] { return (*ownedBodies.back()).emitOpError(); }))) {
+        llvm::errs() << "error: ACIR debug input does not match body '"
+                     << options.bodies[i] << "'\n";
+        return mlir::failure();
+      }
+    }
     units.push_back({*ownedBodies.back(), *ownedHeaders.back()});
   }
   auto emitError = [&] {
@@ -518,6 +540,10 @@ mlir::LogicalResult runStructuredLink(const Options &options,
       return mlir::failure();
     debug = std::move(*collected);
   }
+  (*program)->walk([](mlir::Operation *operation) {
+    operation->removeAttr("ac.debug_operation_id");
+    operation->removeAttr("ac.debug_origins");
+  });
   llvm::raw_string_ostream output(result);
   (*program)->print(output);
   output << '\n';

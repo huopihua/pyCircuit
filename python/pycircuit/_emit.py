@@ -326,7 +326,9 @@ def emit_command(
                 check=False,
             )
             if emitted.returncode:
-                detail = _native_failure_detail(emitted, fold=True)
+                detail = _native_failure_detail(
+                    emitted, fold=True, public_source_locations=True
+                )
                 raise _DriverError(f"native emit rejected final design: {detail}")
             payload = json.loads(emitted.stdout)
             files, receipt = _target_files(payload, target)

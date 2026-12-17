@@ -24,6 +24,10 @@ mlir::LogicalResult validateDebugInfoText(llvm::StringRef text,
                                           ac::detail::EmitError emitError,
                                           llvm::StringRef expectedStage = {});
 
+mlir::LogicalResult validateSourceACIRDebugAgainstUnit(
+    llvm::StringRef text, mlir::ModuleOp unit, mlir::DictionaryAttr sourceOwner,
+    ac::detail::EmitError emitError);
+
 } // namespace acir::compiler
 
 #endif

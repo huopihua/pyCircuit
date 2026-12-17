@@ -152,7 +152,10 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
    - `mlir_location`（可选，string 或 null）：仅 `UnknownLoc` 时字段缺失；
      `FileLineColLoc`/`FileLineColRange` 时为 string；其他 Location 时为 null；
    - `occurrence`（可选，递归 JSON object；仅 HWIR 阶段，见下）；
-   - `authored_site_ref`（可选，uint32；仅 HWIR 阶段，引用同文件
+   - `acir_origins`（GFIR 必填；其他阶段禁止）：排序、去重后的数组，每项严格为
+     `{ "source": uint32, "operation_id": uint32 }`，引用相应 source unit 的 ACIR debug
+     operation identity；linker 合成且没有直接 ACIR 来源的 op 输出空数组；
+   - `authored_site_ref`（可选，uint32；仅 GFIR/HWIR 阶段，引用同文件
      `authored_site.authored_site_id`；无显式 `ac.source_site`/`ac.control_site` 证据时
      字段缺失）。
 2. **`static_expr`**（每个带来源的 StaticExpr 一条）：
@@ -175,8 +178,10 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 - ACIR 只允许 `operation`、`static_expr`、`authored_site`；
 - GFIR 只允许 `operation`、`authored_site`；
 - HWIR 只允许 `operation`、`authored_site`；
-- `operation` record 的 `occurrence` 和 `authored_site_ref` 字段**仅 HWIR 阶段**出现，
-  ACIR/GFIR 阶段不得输出；
+- `operation.acir_origins` 仅 GFIR 阶段出现且必填；数组按 `(source,operation_id)`
+  严格递增，禁止重复；
+- `operation.occurrence` 仅 HWIR 阶段出现；
+- `operation.authored_site_ref` 仅 GFIR/HWIR 阶段出现；
 - `static_expr` record **仅 ACIR 阶段**出现。
 
 validator 必须拒绝当前 `stage` 不允许的 `record_kind`，以及当前阶段或 kind 不允许的
@@ -460,14 +465,29 @@ ACIR 阶段 owner 属性名按 op 类型区分：`ac.source.module`（`SourceMod
 
 ## GFIR 阶段（`pycircuit link --target gfir`）
 
-### 输入与收集挂载点（从成功返回的最终 package 读取，无需前移或快照）
+### 输入与收集挂载点（ACIR identity + linker 显式转换映射 + 最终 package）
+
+请求 `--emit-debug-info` 时，每个 link 输入必须同时提供并验证对应的 ACIR debug
+sidecar。sidecar 的 `stage`、source owner、连续 identity 必须合法；已发布 ACIR body 中
+每个经 strip 后仍存活的 op 必须携带唯一私有 identity，并在 sidecar 中指向 operation
+name 相同的记录；body envelope 中记录的 sidecar SHA-256 必须匹配。已发布 MLIR 文本
+重新解析后的 `getLoc()` 是 artifact 文件位置，不能用于复核原始 Python location；原始
+location 由摘要绑定的 ACIR debug 权威保存。sidecar 可包含 strip 时被删除、因而没有
+body/GFIR 后继的 op；
+缺失、过期或错配时 link 失败且不得发布 GFIR。
+普通 link 不读取也不依赖 ACIR debug。
+
+linker 在 ACIR→GFIR 转换过程中显式传播 `(SourceOwner, ACIR operation_id)`；不得在
+link 完成后依据 location、symbol、operation name、AST path 或 authored-site inventory
+反向猜测。一个 ACIR op 可成为多个 GFIR op 的来源，一个 GFIR op 也可记录多个已排序、
+去重的 ACIR origins；没有直接 ACIR 来源的 linker 合成 op 明确输出空数组。
 
 `StructuredLink.cpp` 的 `buildPackage()` 在 `return success()` 前的实际顺序是：
 
-1. `1584` `stripStructuredProvenance(*package_)` — 擦除 StaticExpr 内嵌来源；
-2. `1585` `attachSourceSites(owners)` — attach **过滤 + 排序 + 去重后**的
+1. `1619` `stripStructuredProvenance(*package_)` — 擦除 StaticExpr 内嵌来源；
+2. `1620` `attachSourceSites(owners)` — attach **过滤 + 排序 + 去重后**的
    side table 到最终 package；
-3. `1587` `verify(*package_)`。
+3. `1622` `verify(*package_)`。
 
 因此 `linkStructuredUnits()` **成功返回**的 GFIR package **已经带有过滤、排序、
 验证后的 `ac.source_sites`**。
@@ -479,7 +499,7 @@ ACIR 阶段 owner 属性名按 op 类型区分：`ac.source.module`（`SourceMod
   **泄漏未进入设计闭包的记录**。
 - 无需「前移」或「strip 前快照」。
 
-GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`898`）内部还有一处更早的
+GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`933`）内部还有一处更早的
 `stripStructuredProvenance`，但那发生在 `attachSourceSites` 之前；只要 exporter
 在 link 成功返回后读取，就必然拿到最终表，不受该中间 strip 影响。
 
@@ -494,14 +514,18 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`898`）内部�
 
 ### records 收集内容
 
-- 输入：`linkStructuredUnits()` 成功返回的**最终 GFIR package**；从 `ac.source_units`
+- 输入：已验证的 ACIR debug identities、linker 记录的显式转换映射，以及
+  `linkStructuredUnits()` 成功返回的**最终 GFIR package**；从 `ac.source_units`
   逐项复制 `sources`，从已过滤、排序、验证的 `ac.source_sites` 解码 authored sites，
   并对最终 package 做确定性前序遍历。
-- 内容：① 每个 GFIR op 的 `operation` record（含当前 `mlir_location`，owner 只按
-  op 自身属性解析）；② 多 SourceOwner 的最终 `authored_site` records；不输出
+- 内容：① 每个 GFIR op 的 `operation` record（含当前 `mlir_location`、必填
+  `acir_origins`，owner 只按 op 自身属性解析，有显式 site 引用时包含
+  `authored_site_ref`）；② 多 SourceOwner 的最终 `authored_site` records；不输出
   `static_expr`，也不从已 strip 的 GFIR 重新推断 StaticExpr provenance。
 - `operation_id` 按最终 GFIR package 的确定性前序遍历从 0 连续分配；跨阶段或跨文件
   不保证一致。
+- 最终 GFIR 遍历只负责枚举存活 op、分配 GFIR identity 并序列化 linker 已建立的
+  provenance；不得用该遍历重新推断 ACIR 来源。
 
 ### 文件命名与登记
 
@@ -517,6 +541,11 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`898`）内部�
 `ac.source_sites`（`LowerStructured.cpp:607`）。debug exporter 位于 target 分支之前
 或作为 target 无关的共享步骤，确保相同 final HWIR 的 C++ 与 Verilog debug canonical
 字节相同。
+
+backend 在 HWIR op 上报告可归因的失败时，必须优先用显式 `ac.source_site`/
+`ac.control_site` 从 `ac.source_sites` 解析 authored Python location；无显式引用时才使用
+已验证的 `ac.location`，两者都不存在时才回退到内部 MLIR location。该诊断定位不依赖
+emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 或临时 artifact 位置。
 
 ### source 规则
 

@@ -12,6 +12,9 @@
 #include <string>
 #include <utility>
 namespace acir::compiler {
+mlir::Location sourceDiagnosticLocation(mlir::Operation *operation);
+mlir::LogicalResult emitUnsupportedInstrumentation(mlir::Operation *operation);
+
 struct EmitNames {
   std::string cppQualified;
   std::string cppClass;

@@ -1,5 +1,6 @@
 #include "../Dialect/ACIR/ACIRSourceContracts.h"
 #include "../Dialect/ACIR/HardwareSourceChecks.h"
+#include "../Dialect/ACIR/SourceProvenance.h"
 #include "FinalCppNames.h"
 #include "HardwareEmitCommon.h"
 #include "mlir/IR/Builders.h"
@@ -21,6 +22,43 @@
 #include <tuple>
 using namespace mlir;
 namespace acir::compiler {
+Location sourceDiagnosticLocation(Operation *operation) {
+  auto package = operation->getParentOfType<ModuleOp>();
+  auto reference =
+      operation->getAttrOfType<DenseI32ArrayAttr>("ac.source_site");
+  StringRef expected;
+  if (isa<ac::SourceObserveOp>(operation))
+    expected = "ac.observe";
+  else if (isa<ac::SourceExpectOp>(operation))
+    expected = "ac.expect";
+  if (package && reference && !expected.empty())
+    if (auto location = ac::detail::lookupAuthoredSiteLocation(
+            package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+            reference, expected))
+      return location;
+  auto span = operation->getAttrOfType<DictionaryAttr>("ac.location");
+  auto path = span ? span.getAs<StringAttr>("path") : StringAttr();
+  auto line = span ? span.getAs<IntegerAttr>("line") : IntegerAttr();
+  auto column = span ? span.getAs<IntegerAttr>("column") : IntegerAttr();
+  auto endLine = span ? span.getAs<IntegerAttr>("end_line") : IntegerAttr();
+  auto endColumn = span ? span.getAs<IntegerAttr>("end_column") : IntegerAttr();
+  if (path && line && column && endLine && endColumn) {
+    auto value = [](IntegerAttr number) {
+      return static_cast<unsigned>(number.getValue().getZExtValue());
+    };
+    return FileLineColRange::get(path, value(line), value(column), value(endLine),
+                                 value(endColumn));
+  }
+  return operation->getLoc();
+}
+
+LogicalResult emitUnsupportedInstrumentation(Operation *operation) {
+  emitError(sourceDiagnosticLocation(operation))
+      << "'" << operation->getName().getStringRef()
+      << "' op hardware instrumentation emission is not implemented";
+  return failure();
+}
+
 StringRef cppSystemClockSupport() {
   return R"cpp(
 class pyc_system_sampled_clock {
@@ -732,7 +770,7 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
     if ((allowSourceChecks || !isa<ac::SourceObserveOp>(op)) &&
         (allowSourceChecks || !isa<ac::SourceExpectOp>(op)))
       return WalkResult::advance();
-    op->emitOpError() << "hardware instrumentation emission is not implemented";
+    (void)emitUnsupportedInstrumentation(op);
     return WalkResult::interrupt();
   });
   if (unsupported.wasInterrupted())

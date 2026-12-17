@@ -1228,7 +1228,7 @@ emitVerilogSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis,
     if (!isa<ac::SourceObserveOp>(op) || system ||
         !reachable.contains(op->getParentOfType<ac::ModuleOp>()))
       return WalkResult::advance();
-    op->emitOpError() << "hardware instrumentation emission is not implemented";
+    (void)emitUnsupportedInstrumentation(op);
     return WalkResult::interrupt();
   });
   if (unsupported.wasInterrupted())

@@ -426,6 +426,15 @@ def _link_structured(
                 body.write_text(view.body, encoding="utf-8")
                 header.write_text(view.interface, encoding="utf-8")
                 command += ["--body", str(body), "--header", str(header)]
+                if emit_debug_info:
+                    if view.debug is None:
+                        raise _DriverError(
+                            "--emit-debug-info requires every input source unit "
+                            "to contain ACIR debug info"
+                        )
+                    debug = scratch / f"{index}.acir.debug.json"
+                    debug.write_text(view.debug, encoding="utf-8")
+                    command += ["--debug", str(debug)]
             program = scratch / "gfir"
             command += ["--top", top, "--output", str(program)]
             if emit_debug_info:

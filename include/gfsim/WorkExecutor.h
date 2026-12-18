@@ -323,7 +323,7 @@ private:
           std::lock_guard lock(batch.errorMutex);
           if (i < batch.firstError) {
             batch.firstError = i;
-            batch.failure.swap(error);
+            batch.failure = std::move(error);
           }
         }
       }

@@ -547,12 +547,20 @@ def test_compile_debug_is_opt_in_and_registered_in_the_unit_receipt(
         "PYCIRCUIT_SOURCE_COMPILER",
         str(_fake_compiler(tmp_path, _COMPILE_DEBUG)),
     )
-    verified: list[tuple[Path, str]] = []
-    monkeypatch.setattr(
-        _native_verify,
-        "verify_debug_info",
-        lambda path, stage: verified.append((path, stage)),
-    )
+    declared = {"package": "demo", "path": "types.py"}
+    verified: list[Path | None] = []
+
+    def owners(
+        body: Path, header: Path, debug: Path | None = None
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        del body, header
+        verified.append(debug)
+        return declared, declared
+
+    # A unit is verified once, through the same native call that binds its body,
+    # interface and debug sidecar. Recording the argument here shows the driver
+    # hands the sidecar to that verification instead of trusting the receipt.
+    monkeypatch.setattr(_native_verify, "verify_source_unit_owners", owners)
 
     cli = _cli(
         "compile",
@@ -574,9 +582,12 @@ def test_compile_debug_is_opt_in_and_registered_in_the_unit_receipt(
     )
     receipt = json.loads((unit / "unit.json").read_text(encoding="utf-8"))
     assert receipt["files"]["debug"] == "types.acir.debug.json"
+    # Publication validates the staged unit, so the recorded path is the staged
+    # sidecar beside the staged body; its name and the receipt pin the artifact.
     assert verified
-    assert all(path.name == "types.acir.debug.json" for path, _stage in verified)
-    assert all(stage == "acir" for _path, stage in verified)
+    assert all(
+        path is not None and path.name == "types.acir.debug.json" for path in verified
+    )
 
 
 @pytest.mark.parametrize(

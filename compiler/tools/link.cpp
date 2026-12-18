@@ -183,10 +183,11 @@ bool parseOptions(int argc, char **argv, Options &options) {
     if (design == unit || (design && hasUnits) || options.target ||
         options.output || options.top || options.parameters || options.emitDebugInfo ||
         options.resetSemantics || options.execution ||
+        (unit && options.debugInputs.size() > 1) ||
         (design && options.unitOwnerOutput) || (unit && options.entryOwnerOutput)) {
       llvm::errs() << "error: --verify-only requires either --design with an "
                       "optional entry-owner report, or exactly one --body/--header "
-                      "pair with an optional unit-owner report\n";
+                      "pair with optional --debug and unit-owner report\n";
       return false;
     }
     return true;
@@ -483,6 +484,8 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   llvm::SmallVector<mlir::OwningOpRef<mlir::ModuleOp>> ownedBodies;
   llvm::SmallVector<mlir::OwningOpRef<mlir::ModuleOp>> ownedHeaders;
   llvm::SmallVector<acir::compiler::StructuredLinkUnit> units;
+  llvm::SmallVector<acir::compiler::SourceACIRDebugIdentityRange>
+      acirDebugIdentities;
   for (size_t i = 0; i < options.bodies.size(); ++i) {
     auto body = readModule(options.bodies[i], context);
     if (!body) {
@@ -502,14 +505,18 @@ mlir::LogicalResult runStructuredLink(const Options &options,
       auto input = llvm::MemoryBuffer::getFile(options.debugInputs[i]);
       auto owner = (*ownedBodies.back())
                        ->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
-      if (!input || !owner ||
-          mlir::failed(acir::compiler::validateSourceACIRDebugAgainstUnit(
-              (*input)->getBuffer(), *ownedBodies.back(), owner,
-              [&] { return (*ownedBodies.back()).emitOpError(); }))) {
+      auto operationCount =
+          input && owner
+              ? acir::compiler::validateSourceACIRDebugAgainstUnit(
+                    (*input)->getBuffer(), *ownedBodies.back(), owner,
+                    [&] { return (*ownedBodies.back()).emitOpError(); })
+              : mlir::FailureOr<uint64_t>(mlir::failure());
+      if (mlir::failed(operationCount)) {
         llvm::errs() << "error: ACIR debug input does not match body '"
                      << options.bodies[i] << "'\n";
         return mlir::failure();
       }
+      acirDebugIdentities.push_back({owner, *operationCount});
     }
     units.push_back({*ownedBodies.back(), *ownedHeaders.back()});
   }
@@ -535,7 +542,8 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   if (mlir::failed(program))
     return mlir::failure();
   if (options.emitDebugInfo) {
-    auto collected = acir::compiler::collectGFIRDebug(**program, emitError);
+    auto collected = acir::compiler::collectGFIRDebug(
+        **program, acirDebugIdentities, emitError);
     if (mlir::failed(collected))
       return mlir::failure();
     debug = std::move(*collected);
@@ -792,8 +800,16 @@ mlir::LogicalResult runVerify(const Options &options,
   if (mlir::failed(acir::compiler::verifyStructuredSourceUnit(
           *body, *header, emitError)))
     return mlir::failure();
+  auto bodyOwner =
+      (*body)->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+  if (!options.debugInputs.empty()) {
+    auto debug = llvm::MemoryBuffer::getFile(options.debugInputs.front());
+    if (!debug || !bodyOwner ||
+        mlir::failed(acir::compiler::validateSourceACIRDebugAgainstUnit(
+            (*debug)->getBuffer(), *body, bodyOwner, emitError)))
+      return emitError() << "Source ACIR debug input does not match its body";
+  }
   if (options.unitOwnerOutput) {
-    auto bodyOwner = (*body)->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
     auto headerOwner =
         (*header)->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
     if (!bodyOwner || !headerOwner)

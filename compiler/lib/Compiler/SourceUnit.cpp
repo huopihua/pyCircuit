@@ -1,5 +1,4 @@
 #include "SourceUnit.h"
-#include "ArtifactDigest.h"
 #include "DebugInfo.h"
 #include "SourceHeaderHelpers.h"
 #include "StructuredSource.h"
@@ -266,8 +265,14 @@ void stripStructuredProvenance(ModuleOp module) {
       if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
         if (auto integer = ac::directBitsConstantInteger(expression))
           constant->setAttr("value", integer);
+    // A private debug identity is not a semantic attribute: it must not keep a
+    // zero-offset extract alive, or debug and non-debug units would differ.
     if (auto extract = dyn_cast<ac::BitsExtractOp>(operation);
-        extract && operation->getDiscardableAttrs().empty())
+        extract &&
+        llvm::all_of(operation->getDiscardableAttrs(),
+                     [](NamedAttribute attribute) {
+                       return attribute.getName() == "ac.debug_operation_id";
+                     }))
       if (auto offset = ac::directBitsConstantInteger(extract.getLow());
           offset && offset.getCanonicalValue() == "0")
         zeroOffsetSlices.push_back(extract);
@@ -414,6 +419,10 @@ extractStructuredSourceInterface(ModuleOp body) {
                            exports, builder));
     builder.create(state);
   }
+  interface->walk([](Operation *operation) {
+    operation->removeAttr("ac.debug_operation_id");
+    operation->removeAttr("ac.debug_sha256");
+  });
   return std::move(interface);
 }
 
@@ -474,20 +483,10 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   }
   std::optional<std::string> debug;
   if (emitDebug) {
-    uint64_t operationID = 0;
-    body->walk<WalkOrder::PreOrder>([&](Operation *operation) {
-      operation->setAttr(
-          "ac.debug_operation_id",
-          IntegerAttr::get(IntegerType::get(body->getContext(), 64),
-                           operationID++));
-    });
     auto collected = collectSourceACIRDebug(*body, sourceOwner, emitError);
     if (failed(collected))
       return failure();
     debug = std::move(*collected);
-    (*body)->setAttr("ac.debug_sha256",
-                     StringAttr::get(body->getContext(),
-                                     artifactSha256(*debug)));
   }
   stripStructuredProvenance(*body);
   if (failed(verify(*body)) ||

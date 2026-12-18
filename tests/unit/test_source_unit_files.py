@@ -57,7 +57,10 @@ def _native_owner_seam(monkeypatch: pytest.MonkeyPatch) -> None:
     declaration changed would still be refused.
     """
 
-    def owners(body: Path, header: Path) -> tuple[dict[str, str], dict[str, str]]:
+    def owners(
+        body: Path, header: Path, debug: Path | None = None
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        del debug
         return _declared_owner(body), _declared_owner(header)
 
     monkeypatch.setattr(

@@ -308,7 +308,8 @@ public:
       if (failed(declarations))
         return failure();
       for (Operation *generated : *declarations)
-        attachDebugOrigin(source, *generated);
+        if (failed(attachDebugOrigin(source, *generated)))
+          return failure();
       return insertPrefixes(*declarations, destination, declarations->back());
     }
 
@@ -320,7 +321,6 @@ public:
 
     OperationState state(source.getLoc(), OperationName(target, context));
     NamedAttrList attrs(source.getAttrs());
-    attachDebugOrigin(source, attrs);
     if (!source.hasAttr("ac.verification_observer"))
       attrs.erase("ac.origin");
     if (!isa<ac::SourceRegisterOp, ac::SourceExplicitMemoryOp>(source))
@@ -380,7 +380,8 @@ public:
         if (failed(operations))
           return failure();
         for (Operation *generated : *operations)
-          attachDebugOrigin(source, *generated);
+          if (failed(attachDebugOrigin(source, *generated)))
+            return failure();
         Operation *copy = operations->back();
         for (auto [oldResult, newResult] :
              llvm::zip(source.getResults(), copy->getResults()))
@@ -411,6 +412,10 @@ public:
       if (control)
         attrs.set("ac.authored_control", control);
     }
+    // Source-only attributes above are rewritten or cleared for loads, calls
+    // and guards. Attach the identity after those rewrites so it survives.
+    if (failed(attachDebugOrigin(source, attrs)))
+      return failure();
     state.addOperands(operands);
     state.addTypes(results);
     state.addAttributes(attrs.getAttrs());
@@ -437,32 +442,55 @@ public:
   }
 
 private:
-  void attachDebugOrigin(Operation &source, NamedAttrList &attrs) {
-    auto id = attrs.erase("ac.debug_operation_id");
+  LogicalResult attachDebugOrigin(Operation &source, NamedAttrList &attrs) {
+    Attribute rawSourceOrigins = source.getAttr("ac.debug_origins");
+    auto sourceOrigins = dyn_cast_or_null<ArrayAttr>(rawSourceOrigins);
+    Attribute rawTargetOrigins = attrs.get("ac.debug_origins");
+    auto targetOrigins = dyn_cast_or_null<ArrayAttr>(rawTargetOrigins);
+    if ((rawSourceOrigins && !sourceOrigins) ||
+        (rawTargetOrigins && !targetOrigins))
+      return source.emitOpError("ac.debug_origins must be an array");
+    auto id = source.getAttrOfType<IntegerAttr>("ac.debug_operation_id");
+    attrs.erase("ac.debug_operation_id");
     if (!id)
-      return;
+      return success();
     DictionaryAttr owner;
     if (auto module = dyn_cast<ac::SourceModuleOp>(source))
       owner = module.getSourceOwnerAttr();
     else if (auto module = source.getParentOfType<ac::SourceModuleOp>())
       owner = module.getSourceOwnerAttr();
+    if (!owner) {
+      auto unit = source.getParentOfType<ModuleOp>();
+      if (!unit)
+        return source.emitOpError(
+            "debug identity has no enclosing Source ACIR unit");
+      owner = unit->getAttrOfType<DictionaryAttr>("ac.source_owner");
+    }
     if (!owner)
-      owner = source.getParentOfType<ModuleOp>()
-                  ->getAttrOfType<DictionaryAttr>("ac.source_owner");
-    if (!owner)
-      return;
+      return source.emitOpError("debug identity has no source owner");
     Builder builder(context);
-    attrs.set(
-        "ac.debug_origins",
-        builder.getArrayAttr({builder.getDictionaryAttr(
-            {builder.getNamedAttr("operation_id", id),
-             builder.getNamedAttr("owner", owner)})}));
+    SmallVector<Attribute> origins;
+    if (sourceOrigins)
+      llvm::append_range(origins, sourceOrigins);
+    if (targetOrigins && rawTargetOrigins != rawSourceOrigins)
+      for (Attribute origin : targetOrigins)
+        if (!sourceOrigins || !llvm::is_contained(sourceOrigins, origin))
+          origins.push_back(origin);
+    auto identity =
+        builder.getDictionaryAttr({builder.getNamedAttr("operation_id", id),
+                                   builder.getNamedAttr("owner", owner)});
+    if (!llvm::is_contained(origins, identity))
+      origins.push_back(identity);
+    attrs.set("ac.debug_origins", builder.getArrayAttr(origins));
+    return success();
   }
 
-  void attachDebugOrigin(Operation &source, Operation &target) {
+  LogicalResult attachDebugOrigin(Operation &source, Operation &target) {
     NamedAttrList attrs(target.getAttrs());
-    attachDebugOrigin(source, attrs);
+    if (failed(attachDebugOrigin(source, attrs)))
+      return failure();
     target.setAttrs(attrs.getDictionary(context));
+    return success();
   }
 
   FailureOr<SmallVector<Value>> callCaptures(ac::SourceCallOp call) {
@@ -671,7 +699,8 @@ private:
         state.addTypes(type);
         state.addAttribute("field", raw);
         chain.push_back(Operation::create(state));
-        attachDebugOrigin(*load, *chain.back());
+        if (failed(attachDebugOrigin(*load, *chain.back())))
+          return failure();
       }
     }
     if (!load.getIndices().empty()) {
@@ -684,7 +713,8 @@ private:
       state.addTypes({table.getElementType(), ac::BitsType::get(
           context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(1)))});
       chain.push_back(Operation::create(state));
-      attachDebugOrigin(*load, *chain.back());
+      if (failed(attachDebugOrigin(*load, *chain.back())))
+        return failure();
     }
     return insertPrefixes(chain, destination, chain.back());
   }
@@ -1714,9 +1744,14 @@ private:
           return failure();
       }
     }
-    for (auto &[op, site] : sites)
-      if (auto reference = references.lookup(site))
-        op->setAttr(isa<gfir::EffectOp>(op) ? "source_site" : "ac.control_site", reference);
+    for (auto &[op, site] : sites) {
+      auto reference = references.lookup(site);
+      if (!reference)
+        return op->emitOpError(
+            "authored source site is absent from the final source table");
+      op->setAttr(isa<gfir::EffectOp>(op) ? "source_site" : "ac.control_site",
+                  reference);
+    }
     return success();
   }
 

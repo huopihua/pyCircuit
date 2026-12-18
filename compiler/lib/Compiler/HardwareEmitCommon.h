@@ -205,6 +205,8 @@ mlir::LogicalResult cppObservationStaging(
     llvm::raw_ostream &out);
 std::string jsonString(llvm::StringRef value);
 std::string displayLiteral(llvm::StringRef value);
+void restoreCppGeneratedLineDirectives(std::string &text,
+                                       llvm::StringRef generatedFile);
 mlir::LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
                                               llvm::StringRef clock,
                                               llvm::StringRef reset,

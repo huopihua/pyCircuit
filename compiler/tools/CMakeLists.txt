@@ -17,6 +17,7 @@ target_link_libraries(pycircuit-link PRIVATE
   ACIRDialect
   ACIRAnalysis
   ACIRDebugInfo
+  ACIRDebugInfoGFIR
   HWIRValidation
   GFIRDialect
   GFIRStructured

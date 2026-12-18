@@ -172,14 +172,14 @@ def _read_full_source_unit(
         raise _PublicationError("source-unit directory file set is not closed")
     for name in expected_names:
         _require_regular(path / name, filesystem)
-    if receipt.debug is not None:
-        _native_verify.verify_debug_info(path / receipt.debug, "acir")
     # The old artifact's own consistency is what is validated here: its body and
     # header must parse, verify, and carry the owner its receipt declares. A unit
     # built against older dependencies is stale, not corrupt, so nothing here
     # re-binds it to the caller's current dependency set.
     body_owner, header_owner = _native_verify.verify_source_unit_owners(
-        path / receipt.body, path / receipt.interface
+        path / receipt.body,
+        path / receipt.interface,
+        path / receipt.debug if receipt.debug is not None else None,
     )
     declared = {"package": receipt.package, "path": receipt.path}
     if body_owner != declared or header_owner != declared:

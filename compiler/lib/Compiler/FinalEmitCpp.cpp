@@ -625,6 +625,7 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
             return failure();
       out.flush();
     }
+    restoreCppGeneratedLineDirectives(group.header, group.headerPath);
     if (!group.sourcePath.empty())
       group.source = "#include \"" + group.headerPath + "\"\n";
     parts.sourceGroups.push_back(std::move(group));

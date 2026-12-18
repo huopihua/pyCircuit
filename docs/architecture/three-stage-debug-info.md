@@ -32,7 +32,7 @@ DebugOccurrence 检查、occurrence/target/排序/ID/引用解析）都放在**�
 
 | 阶段 | 侵入点（唯一允许的改动） |
 | --- | --- |
-| ACIR | 仅在 `compileStructuredPythonSourceUnit`（`SourceUnit.cpp`）内、`stripStructuredProvenance` 之前，插入**一行**条件调用：`if (emitDebug) debug = collectSourceACIRDebug(...)`。这是拿到 strip 前 StaticExpr 来源的唯一可靠方式。 |
+| ACIR | 仅在 `compileStructuredPythonSourceUnit`（`SourceUnit.cpp`）内、`stripStructuredProvenance` 之前，插入条件调用：`if (emitDebug) debug = collectSourceACIRDebug(...)`（以及标准失败传播）。这是拿到 strip 前 StaticExpr 来源的唯一可靠方式。operation ID 的确定性 pre-order 分配、debug 文本收集与 `ac.debug_sha256` 绑定全部封装在该接口内部，调用者不得自行分配 ID 或复刻遍历顺序。 |
 | GFIR | 仅在 `linkStructuredUnits()` 成功返回后，于 `link.cpp` 工具层插入**一行**调用 `collectGFIRDebug(...)`。 |
 | HWIR | 仅在 `emit.cpp` 的 target 分支之前，插入**一行** target 无关的 `collectHWIRDebug(...)` 调用。 |
 
@@ -328,7 +328,10 @@ uint32。segment 不允许额外字段。block argument 必须使用完整路径
    schema 错误（不允许重复）。尤其对于 `authored_site`，validator 必须拒绝输入中的
    重复记录，不得静默去重或归一化；去重是 exporter 在发布 canonical 文件前的责任。
    validator 还必须验证 `authored_site_id` 按 authored-site 的最终排序顺序恰为
-   `0..N-1`，以及每个 `authored_site_ref` 都引用同文件中存在的 ID。
+   `0..N-1`，以及每个 `authored_site_ref` 都引用同文件中存在的 `authored_site` ID。
+   当 operation record 的 `source` 非 null 时，目标记录的 `source` 必须与其相同；
+   operation record 的 `source` 为 null 时表示该 op 自身没有明确 owner，不从引用目标
+   反推 owner，仍允许引用具有明确 `source` 的 authored-site。
 
 - **可选字段缺失 vs 显式 null**：字段缺失 = 不存在/未采集；显式 `null` = 存在但
   无法用目标格式表示。validator 区分二者。
@@ -591,8 +594,10 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
       op 上。其他 op/属性组合均非法。引用无效、operation kind 不匹配或无法映射时
       exporter 报错且不发布文件；两者均不存在时字段缺失。
       exporter 负责依据 IR 属性名与 carrier op 校验上述对应关系；JSON validator
-      看不到原始属性名，只验证 `authored_site_ref` 存在、目标 ID 有效以及被引用记录的
-      `operation` 属于 `ac.expect`、`ac.observe`、`ac.control` 之一。
+      看不到原始属性名，只验证 `authored_site_ref` 存在、目标 ID 有效、operation
+      record 的 `source` 非 null 时与目标记录的 `source` 相同，以及被引用记录的
+      `operation` 属于 `ac.expect`、`ac.observe`、`ac.control` 之一；operation record
+      的 `source` 为 null 时不从引用目标反推 owner。
   - `authored_site`：直接从顶层 `ac.source_sites` 解码的源端 inventory
     （字段同 GFIR 阶段的 `authored_site`，含可选 `anchor`）。
 - **不保证每个 HWIR op 都有 authored provenance**：

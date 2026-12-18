@@ -302,6 +302,7 @@ int main(int argc, char **argv) {
       (!inputStage.empty() && inputStage != "gfir") ||
       (!emitDebugInfo.empty() && emitDebugInfo != "true") ||
       (!emitDebugInfo.empty() && !inputStage.empty()) ||
+      (!emitDebugInfo.empty() && format != "json") ||
       (!cppEntry.empty() && (inputStage != "gfir" ||
                              (cppEntry != "known-pure" &&
                               cppEntry != "observed-replay"))) ||

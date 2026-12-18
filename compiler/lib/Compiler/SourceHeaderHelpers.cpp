@@ -273,24 +273,28 @@ bool sameDeclaration(Operation *definition, Operation *snapshot) {
   bool externalHelper = leftFunction && rightFunction &&
                         !leftFunction.isExternal() && rightFunction.isExternal();
   // Op properties surface both through getPropertiesAsAttribute() and as
-  // entries of getAttrs(), so the visibility exemption applies to both.
-  auto withoutVisibility = [&](Attribute attributes) -> Attribute {
+  // entries of getAttrs(), so private debug identity and the helper visibility
+  // exemption must be removed from both views of the declaration contract.
+  auto contractAttributes = [&](Attribute attributes) -> Attribute {
     auto dictionary = dyn_cast<DictionaryAttr>(attributes);
-    if (!externalHelper || !dictionary)
+    if (!dictionary)
       return attributes;
     SmallVector<NamedAttribute> fields;
     for (NamedAttribute field : dictionary)
-      if (field.getName() != "sym_visibility")
+      if (field.getName() != "ac.debug_operation_id" &&
+          (!externalHelper || field.getName() != "sym_visibility"))
         fields.push_back(field);
     return DictionaryAttr::get(dictionary.getContext(), fields);
   };
-  if (normalizedAttribute(withoutVisibility(definition->getPropertiesAsAttribute())) !=
-      normalizedAttribute(withoutVisibility(snapshot->getPropertiesAsAttribute())))
+  if (normalizedAttribute(
+          contractAttributes(definition->getPropertiesAsAttribute())) !=
+      normalizedAttribute(
+          contractAttributes(snapshot->getPropertiesAsAttribute())))
     return false;
   auto normalizedAttrs = [&](Operation *operation) {
     // The dictionary wrapper normalizes the top-level declaration role the
     // same way as every nested role.
-    return normalizedAttribute(withoutVisibility(
+    return normalizedAttribute(contractAttributes(
         DictionaryAttr::get(operation->getContext(), operation->getAttrs())));
   };
   if (normalizedAttrs(definition) != normalizedAttrs(snapshot))

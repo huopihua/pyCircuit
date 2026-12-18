@@ -36,7 +36,7 @@ _SOURCE_UNIT_OWNER_MISMATCH_EXIT = 3
 # only adapt the location syntax at the public CLI boundary.
 _PYTHON_MLIR_LOCATION = re.compile(
     r'loc\(("(?:[^"\\]|\\.)*\.py"):(\d+):(\d+)'
-    r'(?:\s+to\s+(?::(\d+)|(?:(\d+):(\d+))))?\)'
+    r"(?:\s+to\s+(?::(\d+)|(?:(\d+):(\d+))))?\)"
 )
 
 
@@ -193,7 +193,7 @@ def verify_structured_program_owner(path: Path) -> dict[str, object]:
 
 
 def verify_source_unit_owners(
-    body: Path, header: Path
+    body: Path, header: Path, debug: Path | None = None
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Return the body and header owners of a natively verified source unit."""
 
@@ -201,17 +201,20 @@ def verify_source_unit_owners(
     scratch = Path(tempfile.mkdtemp(prefix="pycircuit-verify-")).resolve()
     try:
         report = scratch / "unit-owner.json"
+        command = [
+            str(helper),
+            "--body",
+            str(body),
+            "--header",
+            str(header),
+            "--verify-only",
+            "--unit-owner-out",
+            str(report),
+        ]
+        if debug is not None:
+            command.extend(("--debug", str(debug)))
         _run(
-            [
-                str(helper),
-                "--body",
-                str(body),
-                "--header",
-                str(header),
-                "--verify-only",
-                "--unit-owner-out",
-                str(report),
-            ],
+            command,
             "published source unit",
             source_unit_owner_mismatch_exit=True,
         )

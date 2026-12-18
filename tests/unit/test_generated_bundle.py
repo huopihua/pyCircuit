@@ -222,7 +222,7 @@ def test_debug_role_is_a_single_sidecar_outside_source_groups(
     _write_bundle(destination, receipt=receipt, files=files)
     verified: list[tuple[Path, str]] = []
     monkeypatch.setattr(
-        "pycircuit._native_verify.verify_debug_info",
+        "pycircuit._source_map.verify_debug_info",
         lambda path, stage: verified.append((path, stage)),
     )
 
@@ -240,6 +240,9 @@ def test_debug_role_is_a_single_sidecar_outside_source_groups(
                 "stderr": "",
             },
         )(),
+    )
+    monkeypatch.setattr(
+        "pycircuit._source_map.native_helper", lambda _kind: Path("pycircuit-emit")
     )
     _validate_emitted_bundle(destination, OWNER)
 

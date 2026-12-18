@@ -45,6 +45,15 @@ target_include_directories(ACIRDebugInfo PUBLIC
   "$<BUILD_INTERFACE:${PYCIRCUIT_SOURCE_DIR}/lib>"
   "$<INSTALL_INTERFACE:include>"
 )
+
+add_acir_library(ACIRDebugInfoGFIR SOURCES
+  DebugInfoGFIR.cpp
+  LINK_LIBRARIES ACIRDebugInfo GFIRDialect
+)
+target_include_directories(ACIRDebugInfoGFIR PUBLIC
+  "$<BUILD_INTERFACE:${PYCIRCUIT_SOURCE_DIR}/lib>"
+  "$<INSTALL_INTERFACE:include>"
+)
 target_link_libraries(ACIRSourceCompiler PUBLIC ACIRDebugInfo)
 
 add_acir_library(ACIRCodegen SOURCES

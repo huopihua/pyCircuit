@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ._generated_bundle import _read_generated_bundle, _reject_duplicate_keys
-from ._native_verify import _native_failure_detail, native_helper
+from ._native_verify import _native_failure_detail, native_helper, verify_debug_info
 from ._publication import _PublicationError
 from ._publication_fs import _PublicationFileSystem
 
@@ -21,9 +21,12 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
     expected_maps = {name for name, role in roles.items() if role == "source-map"}
     debug_files = [name for name, role in roles.items() if role == "debug"]
     if debug_files:
-        from ._native_verify import verify_debug_info
-
-        verify_debug_info(path / debug_files[0], "hwir")
+        if len(debug_files) != 1:
+            raise _PublicationError(
+                "generated bundle requires exactly one registered debug file"
+            )
+        (debug_file,) = debug_files
+        verify_debug_info(path / debug_file, "hwir")
     found_maps = set()
     for group in receipt["source_groups"]:
         maps = [name for name in group["files"] if roles[name] == "source-map"]

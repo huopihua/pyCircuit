@@ -1,4 +1,5 @@
 #include "DebugInfo.h"
+#include "DebugInfoDetail.h"
 #include "ArtifactDigest.h"
 
 #include "Dialect/ACIR/SourceProvenance.h"
@@ -8,7 +9,6 @@
 #include "mlir/IR/Operation.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
-#include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -261,8 +261,9 @@ FailureOr<std::string> spanJSON(DictionaryAttr span,
   return text;
 }
 
-OperationRow::LocationKind locationJSON(Location location, std::string &text,
-                                        ac::detail::EmitError error) {
+FailureOr<OperationRow::LocationKind>
+locationJSON(Location location, std::string &text,
+             ac::detail::EmitError error) {
   if (isa<UnknownLoc>(location))
     return OperationRow::LocationKind::Missing;
   if (!isa<FileLineColLoc, FileLineColRange>(location))
@@ -274,7 +275,7 @@ OperationRow::LocationKind locationJSON(Location location, std::string &text,
       parseAttribute(text, location.getContext()));
   if (!parsed || Location(parsed) != location) {
     error() << "debug location is not canonical";
-    text.clear();
+    return failure();
   }
   return OperationRow::LocationKind::Text;
 }
@@ -402,10 +403,8 @@ authoredRows(ModuleOp module, ArrayRef<SourceRow> sourceRows,
   auto compare = [](const AuthoredRow &a, const AuthoredRow &b) {
     if (a.source != b.source)
       return a.source < b.source ? -1 : 1;
-    for (const auto &[left, right] :
-         {std::pair(StringRef(a.operation), StringRef(b.operation))})
-      if (left != right)
-        return byteLess(left, right) ? -1 : 1;
+    if (a.operation != b.operation)
+      return byteLess(a.operation, b.operation) ? -1 : 1;
     if (bool(a.anchor) != bool(b.anchor))
       return a.anchor ? 1 : -1;
     if (a.anchor != b.anchor)
@@ -669,9 +668,11 @@ std::string serialize(const Document &doc) {
   return text;
 }
 
-FailureOr<Document> collect(ModuleOp module, StringRef stage,
-                            std::optional<DictionaryAttr> owner,
-                            ac::detail::EmitError error) {
+FailureOr<Document> collect(
+    ModuleOp module, StringRef stage, std::optional<DictionaryAttr> owner,
+    ArrayRef<SourceACIRDebugIdentityRange> acirIdentities,
+    llvm::function_ref<bool(Operation *, StringRef)> gfirSiteMatches,
+    ac::detail::EmitError error) {
   Document doc;
   doc.stage = stage.str();
   auto sourceRows = sources(module, owner, error);
@@ -683,11 +684,33 @@ FailureOr<Document> collect(ModuleOp module, StringRef stage,
   if (failed(authored))
     return failure();
   doc.authored = std::move(*authored);
+  SmallVector<std::optional<uint64_t>> acirOperationCounts(doc.sources.size());
+  if (stage == "gfir") {
+    for (const auto &identity : acirIdentities) {
+      if (failed(ac::detail::verifySourceOwner(identity.owner, error)))
+        return failure();
+      auto source = sourceIndex(identity.owner, doc.sources);
+      if (!source || acirOperationCounts[*source])
+        return error()
+               << "GFIR debug ACIR identity inventory does not match sources";
+      acirOperationCounts[*source] = identity.operationCount;
+    }
+    if (llvm::any_of(acirOperationCounts,
+                     [](const auto &count) { return !count; }))
+      return error() << "GFIR debug requires an ACIR identity inventory for "
+                        "every source";
+  }
   uint64_t next = 0;
   auto walked =
       module.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
         if (next > std::numeric_limits<uint32_t>::max())
           return WalkResult::interrupt();
+        if (stage == "acir") {
+          auto identity = op->getAttrOfType<IntegerAttr>("ac.debug_operation_id");
+          auto value = unsignedValue(identity, "ACIR debug operation ID", error);
+          if (!identity || failed(value) || *value != next)
+            return WalkResult::interrupt();
+        }
         DictionaryAttr opOwner;
         if (stage == "acir") {
           if (op->getName().getStringRef() == "ac.source.module")
@@ -715,20 +738,30 @@ FailureOr<Document> collect(ModuleOp module, StringRef stage,
           return WalkResult::interrupt();
         OperationRow row{static_cast<uint32_t>(next++), source,
                          op->getName().getStringRef().str()};
-        row.locationKind = locationJSON(op->getLoc(), row.location, error);
+        auto locationKind = locationJSON(op->getLoc(), row.location, error);
+        if (failed(locationKind))
+          return WalkResult::interrupt();
+        row.locationKind = *locationKind;
         if (stage == "gfir") {
-          auto origins = op->getAttrOfType<ArrayAttr>("ac.debug_origins");
+          Attribute rawOrigins = op->getAttr("ac.debug_origins");
+          auto origins = dyn_cast_or_null<ArrayAttr>(rawOrigins);
+          if (rawOrigins && !origins) {
+            error() << "ac.debug_origins must be an array";
+            return WalkResult::interrupt();
+          }
           if (origins)
             for (Attribute raw : origins) {
               auto origin = dyn_cast<DictionaryAttr>(raw);
-              auto originOwner =
-                  origin ? origin.getAs<DictionaryAttr>("owner") : DictionaryAttr();
-              auto originID =
-                  origin ? origin.getAs<IntegerAttr>("operation_id") : IntegerAttr();
+              auto originOwner = origin ? origin.getAs<DictionaryAttr>("owner")
+                                        : DictionaryAttr();
+              auto originID = origin ? origin.getAs<IntegerAttr>("operation_id")
+                                     : IntegerAttr();
               auto originSource = sourceIndex(originOwner, doc.sources);
-              auto id = unsignedValue(originID, "ACIR debug operation ID", error);
-              if (!origin || origin.size() != 2 || !originSource || failed(id) ||
-                  *id > UINT32_MAX)
+              auto id =
+                  unsignedValue(originID, "ACIR debug operation ID", error);
+              if (!origin || origin.size() != 2 || !originSource ||
+                  failed(id) || *id > UINT32_MAX ||
+                  *id >= *acirOperationCounts[*originSource])
                 return WalkResult::interrupt();
               row.acirOrigins.push_back(
                   {*originSource, static_cast<uint32_t>(*id)});
@@ -741,8 +774,10 @@ FailureOr<Document> collect(ModuleOp module, StringRef stage,
                   row.acirOrigins.begin(), row.acirOrigins.end(),
                   [](const auto &a, const auto &b) {
                     return a.source == b.source && a.operation == b.operation;
-                  }) != row.acirOrigins.end())
+                  }) != row.acirOrigins.end()) {
+            error() << "GFIR debug operation repeats an ACIR origin";
             return WalkResult::interrupt();
+          }
         }
         if (stage == "hwir") {
           auto a = op->getAttrOfType<DictionaryAttr>("ac.origin"),
@@ -776,11 +811,8 @@ FailureOr<Document> collect(ModuleOp module, StringRef stage,
                    authored.operation == "ac.expect") ||
                   (isa<ac::SourceObserveOp>(op) &&
                    authored.operation == "ac.observe");
-              if (auto effect = dyn_cast<gfir::EffectOp>(op))
-                matches = (effect.getKind() == "assert" &&
-                           authored.operation == "ac.expect") ||
-                          (effect.getKind() != "assert" &&
-                           authored.operation == "ac.observe");
+              if (stage == "gfir")
+                matches = gfirSiteMatches(op, authored.operation);
               if (!matches)
                 return WalkResult::interrupt();
             }
@@ -965,7 +997,8 @@ validateTargetValue(const llvm::json::Array *target,
   return success();
 }
 
-void canonicalValue(raw_ostream &out, const llvm::json::Value &value) {
+LogicalResult canonicalValue(raw_ostream &out, const llvm::json::Value &value,
+                             ac::detail::EmitError error) {
   if (auto object = value.getAsObject()) {
     SmallVector<std::pair<std::string, const llvm::json::Value *>> fields;
     for (const auto &field : *object)
@@ -979,38 +1012,40 @@ void canonicalValue(raw_ostream &out, const llvm::json::Value &value) {
         out << ',';
       stringJSON(out, field.first);
       out << ':';
-      canonicalValue(out, *field.second);
+      if (failed(canonicalValue(out, *field.second, error)))
+        return failure();
     }
     out << '}';
-    return;
+    return success();
   }
   if (auto array = value.getAsArray()) {
     out << '[';
     for (auto [index, item] : llvm::enumerate(*array)) {
       if (index)
         out << ',';
-      canonicalValue(out, item);
+      if (failed(canonicalValue(out, item, error)))
+        return failure();
     }
     out << ']';
-    return;
+    return success();
   }
   if (auto text = value.getAsString()) {
     stringJSON(out, *text);
-    return;
+    return success();
   }
   if (auto integer = value.getAsInteger()) {
     out << *integer;
-    return;
+    return success();
   }
   if (auto boolean = value.getAsBoolean()) {
     out << (*boolean ? "true" : "false");
-    return;
+    return success();
   }
   if (value.kind() == llvm::json::Value::Null) {
     out << "null";
-    return;
+    return success();
   }
-  out << "0.0";
+  return error() << "debug JSON numbers must be integers";
 }
 
 } // namespace
@@ -1018,21 +1053,38 @@ void canonicalValue(raw_ostream &out, const llvm::json::Value &value) {
 FailureOr<std::string> collectSourceACIRDebug(ModuleOp unit,
                                               DictionaryAttr owner,
                                               ac::detail::EmitError error) {
-  auto doc = collect(unit, "acir", owner, error);
-  if (failed(doc))
+  uint64_t operationID = 0;
+  unit.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+    operation->setAttr(
+        "ac.debug_operation_id",
+        IntegerAttr::get(IntegerType::get(unit.getContext(), 64),
+                         operationID++));
+  });
+  auto doc = collect(unit, "acir", owner, {}, {}, error);
+  if (failed(doc)) {
+    unit.walk([](Operation *operation) {
+      operation->removeAttr("ac.debug_operation_id");
+    });
     return failure();
-  return serialize(*doc);
+  }
+  std::string text = serialize(*doc);
+  unit->setAttr("ac.debug_sha256",
+                StringAttr::get(unit.getContext(), artifactSha256(text)));
+  return text;
 }
-FailureOr<std::string> collectGFIRDebug(ModuleOp package,
-                                        ac::detail::EmitError error) {
-  auto doc = collect(package, "gfir", std::nullopt, error);
+FailureOr<std::string> detail::collectGFIRDebugWithMatcher(
+    ModuleOp package, ArrayRef<SourceACIRDebugIdentityRange> acirIdentities,
+    llvm::function_ref<bool(Operation *, StringRef)> siteMatches,
+    ac::detail::EmitError error) {
+  auto doc = collect(package, "gfir", std::nullopt, acirIdentities,
+                     siteMatches, error);
   if (failed(doc))
     return failure();
   return serialize(*doc);
 }
 FailureOr<std::string> collectHWIRDebug(ModuleOp package,
                                         ac::detail::EmitError error) {
-  auto doc = collect(package, "hwir", std::nullopt, error);
+  auto doc = collect(package, "hwir", std::nullopt, {}, {}, error);
   if (failed(doc))
     return failure();
   return serialize(*doc);
@@ -1042,6 +1094,14 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
                                     ac::detail::EmitError error,
                                     StringRef expectedStage) {
   auto parsed = llvm::json::parse(text);
+  std::string canonical;
+  if (parsed) {
+    llvm::raw_string_ostream output(canonical);
+    if (failed(canonicalValue(output, *parsed, error)))
+      return failure();
+    output << '\n';
+    output.flush();
+  }
   auto object = parsed ? parsed->getAsObject() : nullptr;
   auto kind = object ? object->getString("kind") : std::nullopt;
   auto stage = object ? object->getString("stage") : std::nullopt;
@@ -1080,9 +1140,14 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
   uint64_t nextOperation = 0, nextAuthored = 0;
   int group = 0;
   std::set<std::pair<uint64_t, std::string>> staticKeys;
-  std::set<uint64_t> authoredIDs, references;
+  std::set<uint64_t> authoredIDs;
+  SmallVector<std::pair<uint64_t, std::optional<uint64_t>>> references;
   std::optional<std::pair<uint64_t, SmallVector<TargetSegment>>> previousStatic;
-  std::map<uint64_t, std::string> authoredOperations;
+  struct AuthoredTarget {
+    uint64_t source;
+    std::string operation;
+  };
+  std::map<uint64_t, AuthoredTarget> authoredTargets;
   std::optional<std::tuple<uint64_t, std::string, bool, std::string,
                            std::string, std::string>>
       previousAuthored;
@@ -1092,12 +1157,15 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
     if (!record || !recordKind)
       return error() << "debug record is invalid";
     auto sourceValue = record->get("source");
-    if (!sourceValue ||
-        (!sourceValue->getAsNull() &&
-         (failed(jsonU64(sourceValue, "record source", error)) ||
-          *jsonU64(sourceValue, "record source", error) >=
-              sourcesValue->size())))
+    std::optional<uint64_t> recordSource;
+    if (!sourceValue)
       return error() << "debug record source is invalid";
+    if (!sourceValue->getAsNull()) {
+      auto parsedSource = jsonU64(sourceValue, "record source", error);
+      if (failed(parsedSource) || *parsedSource >= sourcesValue->size())
+        return error() << "debug record source is invalid";
+      recordSource = *parsedSource;
+    }
     if (*recordKind == "operation") {
       if (group > 0 ||
           !exactFields(*record,
@@ -1148,7 +1216,7 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
         auto idRef = jsonU64(ref, "authored_site_ref", error);
         if (failed(idRef) || *idRef > UINT32_MAX)
           return failure();
-        references.insert(*idRef);
+        references.emplace_back(*idRef, recordSource);
       }
       if (auto location = record->get("mlir_location")) {
         if (!location->getAsNull()) {
@@ -1191,7 +1259,8 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
         return failure();
       std::string target;
       llvm::raw_string_ostream targetOut(target);
-      canonicalValue(targetOut, *record->get("target"));
+      if (failed(canonicalValue(targetOut, *record->get("target"), error)))
+        return failure();
       targetOut.flush();
       if (!staticKeys.insert({*id, target}).second)
         return error() << "debug repeats a StaticExpr target";
@@ -1224,12 +1293,15 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
       authoredIDs.insert(*id);
       auto source = jsonU64(sourceValue, "authored source", error);
       auto operation = record->getString("operation");
-      authoredOperations.emplace(*id, operation->str());
+      authoredTargets.emplace(*id,
+                              AuthoredTarget{*source, operation->str()});
       auto anchor = record->getString("anchor");
       std::string location, origin;
       llvm::raw_string_ostream locationOut(location), originOut(origin);
-      canonicalValue(locationOut, *record->get("location_dict"));
-      canonicalValue(originOut, *record->get("origin"));
+      if (failed(canonicalValue(locationOut, *record->get("location_dict"),
+                                error)) ||
+          failed(canonicalValue(originOut, *record->get("origin"), error)))
+        return failure();
       locationOut.flush();
       originOut.flush();
       auto current = std::tuple(*source, operation->str(), bool(anchor),
@@ -1261,27 +1333,27 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
     } else
       return error() << "debug record_kind is invalid";
   }
-  for (uint64_t reference : references)
+  for (auto [reference, operationSource] : references)
     if (!authoredIDs.contains(reference))
       return error() << "debug authored_site_ref is dangling";
-    else if (StringRef operation = authoredOperations.at(reference);
+    else if (const auto &target = authoredTargets.at(reference);
+             operationSource && *operationSource != target.source)
+      return error()
+             << "debug authored_site_ref crosses source ownership";
+    else if (StringRef operation = target.operation;
              operation != "ac.expect" && operation != "ac.observe" &&
              operation != "ac.control")
       return error()
              << "debug authored_site_ref has an invalid target operation";
-  std::string canonical;
-  llvm::raw_string_ostream output(canonical);
-  canonicalValue(output, *parsed);
-  output << '\n';
-  output.flush();
   if (canonical != text)
     return error() << "debug info is not canonical JSON";
   return success();
 }
 
-LogicalResult validateSourceACIRDebugAgainstUnit(
-    StringRef text, ModuleOp unit, DictionaryAttr sourceOwner,
-    ac::detail::EmitError error) {
+FailureOr<uint64_t>
+validateSourceACIRDebugAgainstUnit(StringRef text, ModuleOp unit,
+                                   DictionaryAttr sourceOwner,
+                                   ac::detail::EmitError error) {
   if (failed(validateDebugInfoText(text, *unit.getContext(), error, "acir")))
     return failure();
   auto expectedHash = unit->getAttrOfType<StringAttr>("ac.debug_sha256");
@@ -1308,22 +1380,25 @@ LogicalResult validateSourceACIRDebugAgainstUnit(
       operations.push_back(record);
   }
   DenseSet<uint64_t> seen;
+  std::optional<uint64_t> previous;
   WalkResult walked = unit.walk<WalkOrder::PreOrder>([&](Operation *operation) {
     auto id = operation->getAttrOfType<IntegerAttr>("ac.debug_operation_id");
     if (!id)
       return WalkResult::interrupt();
     auto value = unsignedValue(id, "ACIR debug operation ID", error);
-    if (failed(value) || *value >= operations.size() || !seen.insert(*value).second)
+    if (failed(value) || *value >= operations.size() ||
+        !seen.insert(*value).second || (previous && *value <= *previous))
       return WalkResult::interrupt();
     const auto *record = operations[*value];
     auto operationName = record->getString("operation");
     if (!operationName || *operationName != operation->getName().getStringRef())
       return WalkResult::interrupt();
+    previous = *value;
     return WalkResult::advance();
   });
   if (walked.wasInterrupted())
     return error() << "ACIR debug operations do not match their body";
-  return success();
+  return operations.size();
 }
 
 } // namespace acir::compiler

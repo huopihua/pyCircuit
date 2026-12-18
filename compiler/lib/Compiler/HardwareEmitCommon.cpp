@@ -20,8 +20,20 @@
 #include <functional>
 #include <limits>
 #include <tuple>
+#include <utility>
 using namespace mlir;
 namespace acir::compiler {
+namespace {
+constexpr StringLiteral cppGeneratedLineRestore =
+    "#line 0 \"<pycircuit-generated-restore>\"";
+
+void cppStringLiteral(raw_ostream &out, StringRef value) {
+  out << '"';
+  out.write_escaped(value, false);
+  out << '"';
+}
+} // namespace
+
 Location sourceDiagnosticLocation(Operation *operation) {
   auto package = operation->getParentOfType<ModuleOp>();
   auto reference =
@@ -57,6 +69,18 @@ LogicalResult emitUnsupportedInstrumentation(Operation *operation) {
       << "'" << operation->getName().getStringRef()
       << "' op hardware instrumentation emission is not implemented";
   return failure();
+}
+
+// The generated `#line` directive only names a file and a line; a column would
+// not change where a C++ compiler reports the diagnostic.
+static std::pair<StringAttr, unsigned>
+cppSourcePosition(Operation *operation) {
+  auto location = sourceDiagnosticLocation(operation);
+  if (auto range = dyn_cast<FileLineColRange>(location))
+    return {range.getFilename(), range.getStartLine()};
+  if (auto point = dyn_cast<FileLineColLoc>(location))
+    return {point.getFilename(), point.getLine()};
+  return {};
 }
 
 StringRef cppSystemClockSupport() {
@@ -2277,10 +2301,11 @@ observationPayloadWidth(HardwareEmitContext &context,
   if (failed(width))
     return failure();
   if (*width == 0 || *width > std::numeric_limits<std::uint32_t>::max())
-    return observe.emitOpError()
+    return emitError(sourceDiagnosticLocation(observe))
            << "observation payload width exceeds Runtime capacity";
   if (occurrence.site.gauge && *width > 64)
-    return observe.emitOpError() << "numeric report requires at most 64 bits";
+    return emitError(sourceDiagnosticLocation(observe))
+           << "numeric report requires at most 64 bits";
   return *width;
 }
 StringRef cppObservationSupport() {
@@ -2385,6 +2410,7 @@ cppObservationStaging(HardwareEmitContext &context, ac::ModuleOp definition,
   // `ObservationDescriptor` and therefore its own globally unique ordinal.
   for (auto [index, site] : llvm::enumerate(sites->second)) {
     auto observe = cast<ac::SourceObserveOp>(site.op);
+    auto [sourceFile, sourceLine] = cppSourcePosition(observe);
     auto path = value(observe.getPath());
     if (failed(path))
       return failure();
@@ -2400,13 +2426,19 @@ cppObservationStaging(HardwareEmitContext &context, ac::ModuleOp definition,
       return failure();
     uint64_t width = *resolvedWidth;
     if (site.gauge && width > 64)
-      return observe.emitOpError() << "numeric report requires at most 64 bits";
+      return emitError(sourceDiagnosticLocation(observe))
+             << "numeric report requires at most 64 bits";
     auto payload = context.cppType(observed.getType(), bindings, observe);
     if (failed(payload))
       return failure();
     // A Gauge is published as the raw unsigned bit pattern because
     // `ObservationSlots::Precommit` accepts only `Unsigned` gauges; a one-bit
     // Event keeps the source `bool` shape the runner protocol carries.
+    if (sourceFile && sourceLine) {
+      out << "#line " << sourceLine << ' ';
+      cppStringLiteral(out, sourceFile.getValue());
+      out << "\n";
+    }
     out << "    static_assert(gfsim::hardware_traits<" << *payload
         << ">::width == " << width
         << ", \"native observation width must be resolved at emission\");\n"
@@ -2426,8 +2458,27 @@ cppObservationStaging(HardwareEmitContext &context, ac::ModuleOp definition,
         << "pyc_observed_path.isFullyKnown() && "
            "static_cast<bool>(pyc_observed_path.value().value() & 1u));\n"
         << "    }\n";
+    if (sourceFile && sourceLine)
+      out << cppGeneratedLineRestore << "\n";
   }
   return success();
+}
+
+void restoreCppGeneratedLineDirectives(std::string &text,
+                                       StringRef generatedFile) {
+  size_t search = 0;
+  while ((search = text.find(cppGeneratedLineRestore.str(), search)) !=
+         std::string::npos) {
+    uint64_t nextLine =
+        2 + std::count(text.begin(), text.begin() + search, '\n');
+    std::string replacement;
+    llvm::raw_string_ostream out(replacement);
+    out << "#line " << nextLine << ' ';
+    cppStringLiteral(out, generatedFile);
+    out.flush();
+    text.replace(search, cppGeneratedLineRestore.size(), replacement);
+    search += replacement.size();
+  }
 }
 } // namespace acir::compiler
 

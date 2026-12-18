@@ -1,6 +1,7 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "AnalysisResolver.h"
 #include "HardwareSourceChecks.h"
+#include "SourceProvenance.h"
 #include "SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "ACIRSourceContracts.h"
@@ -14,6 +15,30 @@
 #include <optional>
 using namespace mlir;
 namespace acir::ac {
+
+static Location sourceObserveLocation(SourceObserveOp observe) {
+  auto package = observe->getParentOfType<mlir::ModuleOp>();
+  auto reference =
+      observe->getAttrOfType<DenseI32ArrayAttr>("ac.source_site");
+  if (package && reference)
+    if (auto location = detail::lookupAuthoredSiteLocation(
+            package->getAttrOfType<ArrayAttr>(detail::sourceSitesAttr),
+            reference, "ac.observe"))
+      return location;
+  auto span = observe->getAttrOfType<DictionaryAttr>("ac.location");
+  auto path = span ? span.getAs<StringAttr>("path") : StringAttr();
+  auto line = span ? span.getAs<IntegerAttr>("line") : IntegerAttr();
+  auto column = span ? span.getAs<IntegerAttr>("column") : IntegerAttr();
+  auto endLine = span ? span.getAs<IntegerAttr>("end_line") : IntegerAttr();
+  auto endColumn = span ? span.getAs<IntegerAttr>("end_column") : IntegerAttr();
+  if (!path || !line || !column || !endLine || !endColumn)
+    return observe.getLoc();
+  auto value = [](IntegerAttr number) {
+    return static_cast<unsigned>(number.getValue().getZExtValue());
+  };
+  return FileLineColRange::get(path, value(line), value(column), value(endLine),
+                               value(endColumn));
+}
 
 HardwareAnalysis::HardwareAnalysis(mlir::ModuleOp package) : package(package) {
   if (!package || package->getNumRegions() != 1 ||
@@ -611,7 +636,8 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   }
   if (auto observe = dyn_cast<SourceObserveOp>(op))
     if (observe.getKind() == "report" && inputs.size() == 2 && inputs[1] > 64)
-      return op->emitOpError() << "numeric report requires at most 64 bits";
+      return emitError(sourceObserveLocation(observe))
+             << "numeric report requires at most 64 bits";
   if (auto constant = dyn_cast<BitsConstantOp>(op)) {
     auto value = evaluateStatic(constant.getValue(), bindings, op);
     if (failed(value))

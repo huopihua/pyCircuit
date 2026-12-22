@@ -538,7 +538,8 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   }
   auto program = acir::compiler::linkStructuredUnits(
       units, *options.top, emitError, options.resetSemantics.value_or("strict"),
-      overrides.getDictionary(&context), options.execution.value_or(""));
+      overrides.getDictionary(&context), options.execution.value_or(""),
+      acirDebugIdentities);
   if (mlir::failed(program))
     return mlir::failure();
   if (options.emitDebugInfo) {
@@ -547,6 +548,10 @@ mlir::LogicalResult runStructuredLink(const Options &options,
     if (mlir::failed(collected))
       return mlir::failure();
     debug = std::move(*collected);
+    (**program)->setAttr(
+        "ac.debug_sha256",
+        mlir::StringAttr::get(&context,
+                              acir::compiler::artifactSha256(debug)));
   }
   (*program)->walk([](mlir::Operation *operation) {
     operation->removeAttr("ac.debug_operation_id");
@@ -615,6 +620,7 @@ struct StructuredManifestExpectation {
   std::string designHash;
   StructuredSourceOwners owners;
   std::optional<std::string> debugHash;
+  std::optional<std::string> debugText;
 };
 
 mlir::FailureOr<StructuredManifestExpectation>
@@ -659,6 +665,7 @@ readStructuredManifest(llvm::StringRef directory,
   auto designHash = design ? design->getString("sha256") : std::nullopt;
   auto debugPath = debug ? debug->getString("path") : std::nullopt;
   auto debugHash = debug ? debug->getString("sha256") : std::nullopt;
+  std::optional<std::string> debugText;
   if (!object || kind != "pycircuit-gfir" || !root ||
       root->empty() || designPath != "design.gfir.mlir" || !designHash || !sources)
     return emitError() << "GFIR.json has an invalid root/design record";
@@ -684,10 +691,12 @@ readStructuredManifest(llvm::StringRef directory,
         failed(acir::compiler::validateDebugInfoText(
             (*input)->getBuffer(), context, emitError, "gfir")))
       return emitError() << "GFIR debug file does not match gfir.json";
+    debugText = (*input)->getBuffer().str();
   }
   return StructuredManifestExpectation{root->str(), designHash->str(),
                                        std::move(owners),
-                                       debugHash ? std::optional<std::string>(debugHash->str()) : std::nullopt};
+                                       debugHash ? std::optional<std::string>(debugHash->str()) : std::nullopt,
+                                       std::move(debugText)};
 }
 
 bool looksStructuredPackage(mlir::ModuleOp package) {
@@ -757,6 +766,14 @@ mlir::LogicalResult runVerify(const Options &options,
           return mlir::failure();
         if (*owners != manifest->owners)
           return emitError() << "structured source owners do not match gfir.json";
+        if (bool((*input)->getAttr("ac.debug_sha256")) !=
+            bool(manifest->debugText))
+          return emitError()
+                 << "GFIR debug binding does not match gfir.json";
+        if (manifest->debugText &&
+            failed(acir::compiler::validateGFIRDebugAgainstPackage(
+                *manifest->debugText, *input, emitError)))
+          return emitError() << "GFIR debug file does not match its package";
       }
       if (((*input)->hasAttr("gfir.execution_model") ||
            (*input)->hasAttr("gfir.execution_selection")) &&

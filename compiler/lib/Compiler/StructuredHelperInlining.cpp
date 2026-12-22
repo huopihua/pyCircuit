@@ -1,6 +1,8 @@
 #include "StructuredHelperInlining.h"
 #include "StructuredValueUpdates.h"
 
+#include "DebugInfo.h"
+
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
@@ -43,13 +45,30 @@ private:
   Operation *make(OpBuilder &builder, Operation &site, StringRef name,
                   ValueRange operands, TypeRange results,
                   ArrayRef<NamedAttribute> attrs = {});
+  ArrayAttr mergedDebugOrigins(Operation &site);
 
   SymbolTable symbols;
   ac::HardwareAnalysis hardware;
   ac::detail::SourceCheckBudget budget{ac::HardwareSourceCheckLimits{}};
   llvm::SmallPtrSet<Operation *, 8> active;
+  SmallVector<ArrayAttr> callOrigins;
   uint64_t remainingOccurrences = 0;
 };
+
+ArrayAttr HelperInliner::mergedDebugOrigins(Operation &site) {
+  SmallVector<Attribute> origins;
+  auto append = [&](ArrayAttr values) {
+    if (values)
+      for (Attribute value : values)
+        if (!llvm::is_contained(origins, value))
+          origins.push_back(value);
+  };
+  append(site.getAttrOfType<ArrayAttr>("ac.debug_origins"));
+  for (ArrayAttr values : callOrigins)
+    append(values);
+  llvm::sort(origins, gfirDebugOriginLess);
+  return origins.empty() ? ArrayAttr() : ArrayAttr::get(site.getContext(), origins);
+}
 
 Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
                                StringRef name, ValueRange operands,
@@ -59,6 +78,8 @@ Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
   state.addOperands(operands);
   state.addTypes(results);
   state.addAttributes(attrs);
+  if (ArrayAttr origins = mergedDebugOrigins(site))
+    state.addAttribute("ac.debug_origins", origins);
   return builder.create(state);
 }
 
@@ -94,6 +115,15 @@ LogicalResult HelperInliner::lowerIf(Operation &branch, OpBuilder &builder,
     return failure();
   if (yes->size() != branch.getNumResults() || no->size() != branch.getNumResults())
     return branch.emitOpError("conditional helper result arity mismatch");
+  Attribute originalOrigins = branch.getAttr("ac.debug_origins");
+  if (ArrayAttr origins = mergedDebugOrigins(branch))
+    branch.setAttr("ac.debug_origins", origins);
+  auto restoreOrigins = llvm::scope_exit([&] {
+    if (originalOrigins)
+      branch.setAttr("ac.debug_origins", originalOrigins);
+    else
+      branch.removeAttr("ac.debug_origins");
+  });
   Value condition = mapping.lookup(branch.getOperand(0));
   for (auto [result, onTrue, onFalse] :
        llvm::zip_equal(branch.getResults(), *yes, *no)) {
@@ -176,6 +206,8 @@ LogicalResult HelperInliner::lowerMatch(ac::SourceMatchOp match) {
     OperationState state(match.getLoc(), gfir::IfOp::getOperationName());
     state.addOperands(condition);
     state.addTypes(match.getResultTypes());
+    if (ArrayAttr origins = mergedDebugOrigins(*match))
+      state.addAttribute("ac.debug_origins", origins);
     state.addRegion()->takeBody(arm);
     state.addRegion();
     Operation *branch = builder.create(state);
@@ -267,6 +299,8 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
     copy = builder.create(state);
     mapping.map(operation.getResults(), copy->getResults());
   }
+  if (ArrayAttr origins = mergedDebugOrigins(operation))
+    copy->setAttr("ac.debug_origins", origins);
   for (auto [oldRegion, newRegion] :
        llvm::zip_equal(operation.getRegions(), copy->getRegions())) {
     if (!oldRegion.hasOneBlock())
@@ -293,6 +327,12 @@ HelperInliner::call(func::CallOp site, ValueRange operands, OpBuilder &builder) 
   if (!remainingOccurrences)
     return site.emitOpError("structured helper expansion exceeds the occurrences budget");
   --remainingOccurrences;
+  Attribute rawOrigins = site->getAttr("ac.debug_origins");
+  auto origins = dyn_cast_or_null<ArrayAttr>(rawOrigins);
+  if (rawOrigins && !origins)
+    return site.emitOpError("ac.debug_origins must be an array");
+  callOrigins.push_back(origins);
+  auto popOrigins = llvm::scope_exit([&] { callOrigins.pop_back(); });
   auto helper = symbols.lookup<func::FuncOp>(site.getCallee());
   if (!helper || !helper.getBody().hasOneBlock() || helper.getBody().front().empty())
     return site.emitOpError("expected a defined single-block structured helper");

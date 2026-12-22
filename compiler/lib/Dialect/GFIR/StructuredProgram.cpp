@@ -20,10 +20,17 @@ namespace acir::gfir {
 namespace detail {
 
 LogicalResult verifyAttributes(Operation *op, ArrayRef<StringRef> allowed) {
-  for (NamedAttribute attr : op->getAttrs())
-    if (!llvm::is_contained(allowed, attr.getName().getValue()))
-      return op->emitOpError() << "unsupported GFIR attribute "
-                               << attr.getName();
+  for (NamedAttribute attr : op->getAttrs()) {
+    StringRef name = attr.getName().getValue();
+    if (llvm::is_contained(allowed, name))
+      continue;
+    // Private identities only travel between the linker and the lowerer; they
+    // are stripped before publication and are not part of any semantic contract.
+    if (name == "ac.debug_origins" || name == "ac.debug_operation_id" ||
+        name == "ac.debug_source_owner")
+      continue;
+    return op->emitOpError() << "unsupported GFIR attribute " << name;
+  }
   return success();
 }
 
@@ -2238,8 +2245,18 @@ FailureOr<StructuredProgram> Analyzer::run() {
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
                                         "gfir.execution_model", "gfir.execution_selection",
-                                        "ac.source_units", "ac.source_sites"})))
+                                        "ac.source_units", "ac.source_sites",
+                                        "ac.debug_sha256"})))
     return failure();
+  if (Attribute raw = package->getAttr("ac.debug_sha256")) {
+    auto digest = dyn_cast<StringAttr>(raw);
+    if (!digest || digest.size() != 64 ||
+        !llvm::all_of(digest.getValue(), [](char value) {
+          return (value >= '0' && value <= '9') ||
+                 (value >= 'a' && value <= 'f');
+        }))
+      return package.emitOpError("ac.debug_sha256 must be a SHA-256 string");
+  }
   if (Attribute sites = package->getAttr("ac.source_sites");
       sites && !isa<ArrayAttr>(sites))
     return package.emitOpError("ac.source_sites must be an array");

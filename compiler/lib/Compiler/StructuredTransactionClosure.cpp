@@ -3,6 +3,7 @@
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
@@ -33,6 +34,22 @@ struct Occurrence {
   IRMapping graph;
   DenseMap<StringAttr, StringAttr> names{};
 };
+
+// A clone keeps its private ACIR identity but not the unit that assigned it.
+// Remember the defining owner so the GFIR debug origin can pair the two even
+// after the op moves into the caller's module during transaction closure.
+void rememberDebugOwner(Operation &source, Operation *copy) {
+  if (!source.getAttrOfType<IntegerAttr>("ac.debug_operation_id"))
+    return;
+  DictionaryAttr owner;
+  if (auto module = source.getParentOfType<ac::SourceModuleOp>())
+    owner = module.getSourceOwnerAttr();
+  if (!owner)
+    if (auto unit = source.getParentOfType<mlir::ModuleOp>())
+      owner = unit->getAttrOfType<DictionaryAttr>("ac.source_owner");
+  if (owner)
+    copy->setAttr("ac.debug_source_owner", owner);
+}
 
 // Localize storage and graph values in one domain before expanding ordered
 // calls. Each lexical declaration has a distinct binding per occurrence.
@@ -194,6 +211,7 @@ LogicalResult TransactionClosure::cloneGraph(Occurrence &scope) {
     } else {
       copy = builder.clone(sourceOp, local);
     }
+    rememberDebugOwner(sourceOp, copy);
     if (auto symbol = sourceOp.getAttrOfType<StringAttr>("sym_name"))
       copy->setAttr("sym_name", scope.names.lookup(symbol));
     if (auto result = dyn_cast<ac::SourceResultOp>(copy))
@@ -264,6 +282,7 @@ LogicalResult TransactionClosure::cloneBlock(Occurrence &scope, Block &old,
       if (failed(value(scope, mapping, operand)))
         return failure();
     auto *cloned = at.cloneWithoutRegions(op, mapping);
+    rememberDebugOwner(op, cloned);
     // The physical instance disappears, but the observation still belongs to
     // the actual receiver of this ordered execution, not the caller's alias.
     if (auto effect = dyn_cast<ac::SourceEffectOp>(op);

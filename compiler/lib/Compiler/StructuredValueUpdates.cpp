@@ -1,5 +1,7 @@
 #include "StructuredValueUpdates.h"
 
+#include "DebugInfo.h"
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
@@ -19,13 +21,42 @@ using namespace mlir;
 namespace acir::compiler {
 namespace {
 
-Operation *make(OpBuilder &builder, Location loc, StringRef name,
+void attachDebugOrigins(OperationState &state, Operation &site) {
+  if (Attribute origins = site.getAttr("ac.debug_origins"))
+    state.addAttribute("ac.debug_origins", origins);
+}
+
+LogicalResult mergeDebugOrigins(Operation &target, Operation &source) {
+  Attribute rawTarget = target.getAttr("ac.debug_origins");
+  Attribute rawSource = source.getAttr("ac.debug_origins");
+  auto targetOrigins = dyn_cast_or_null<ArrayAttr>(rawTarget);
+  auto sourceOrigins = dyn_cast_or_null<ArrayAttr>(rawSource);
+  if ((rawTarget && !targetOrigins) || (rawSource && !sourceOrigins))
+    return source.emitOpError("ac.debug_origins must be an array");
+  SmallVector<Attribute> origins;
+  auto append = [&](ArrayAttr values) {
+    if (values)
+      for (Attribute value : values)
+        if (!llvm::is_contained(origins, value))
+          origins.push_back(value);
+  };
+  append(targetOrigins);
+  append(sourceOrigins);
+  llvm::sort(origins, gfirDebugOriginLess);
+  if (!origins.empty())
+    target.setAttr("ac.debug_origins",
+                   ArrayAttr::get(target.getContext(), origins));
+  return success();
+}
+
+Operation *make(OpBuilder &builder, Operation &site, StringRef name,
                 ValueRange operands, TypeRange results,
                 ArrayRef<NamedAttribute> attrs = {}) {
-  OperationState state(loc, name);
+  OperationState state(site.getLoc(), name);
   state.addOperands(operands);
   state.addTypes(results);
   state.addAttributes(attrs);
+  attachDebugOrigins(state, site);
   return builder.create(state);
 }
 
@@ -50,7 +81,6 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
   if (!declaration)
     return site->emitOpError("missing declaration for structured field update");
 
-  Location loc = site->getLoc();
   auto constructed = record.getDefiningOp<ac::StructCreateOp>();
   SmallVector<Value> fields;
   bool found = false;
@@ -67,7 +97,7 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
     }
     Value previous = constructed ? constructed->getOperand(ordinal) : Value();
     if (!previous || previous.getType() != fieldType)
-      previous = make(builder, loc, ac::StructGetOp::getOperationName(),
+      previous = make(builder, *site, ac::StructGetOp::getOperationName(),
                       {record}, {fieldType},
                       {builder.getNamedAttr("field", name)})->getResult(0);
     if (name == path.front()) {
@@ -82,7 +112,7 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
   }
   if (!found)
     return site->emitOpError("unknown field in structured update path");
-  return make(builder, loc, ac::StructCreateOp::getOperationName(),
+  return make(builder, *site, ac::StructCreateOp::getOperationName(),
               fields, {type})->getResult(0);
 }
 
@@ -124,6 +154,7 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
   state.addTypes(type);
   state.addAttribute("shape", type.getShape());
   state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
+  attachDebugOrigins(state, *update);
   auto *body = new Block();
   state.addRegion()->push_back(body);
   Value ordinal = body->addArgument(ordinalType, loc);
@@ -134,7 +165,7 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
   OpBuilder row(context);
   row.setInsertionPointToEnd(body);
   auto widen = [&](Value value, Type wider) {
-    return make(row, loc, ac::BitsResizeOp::getOperationName(), {value}, {wider},
+    return make(row, *update, ac::BitsResizeOp::getOperationName(), {value}, {wider},
                 {row.getNamedAttr("mode", row.getStringAttr("zext"))})
         ->getResult(0);
   };
@@ -142,7 +173,7 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
     ordinal = widen(ordinal, selected.getType());
   else if (*indexWidth < ordinalWidth)
     selected = widen(selected, ordinal.getType());
-  auto equal = make(row, loc, ac::BitsCompareOp::getOperationName(),
+  auto equal = make(row, *update, ac::BitsCompareOp::getOperationName(),
                     {ordinal, selected}, {bits(context, 1)},
                     {row.getNamedAttr("predicate", row.getStringAttr("eq"))})
                    ->getResult(0);
@@ -156,7 +187,7 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
                                   rowFields.getValue(), equal);
   if (failed(value))
     return failure();
-  make(row, loc, ac::YieldOp::getOperationName(), {*value}, {});
+  make(row, *update, ac::YieldOp::getOperationName(), {*value}, {});
   return builder.create(state)->getResult(0);
 }
 
@@ -175,7 +206,7 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
   if (yes == no)
     return yes;
   if (isa<ac::BitsType>(type))
-    return make(builder, site.getLoc(), ac::BitsSelectOp::getOperationName(),
+    return make(builder, site, ac::BitsSelectOp::getOperationName(),
                 {condition, yes, no}, {type})->getResult(0);
   if (auto enumeration = dyn_cast<ac::EnumType>(type)) {
     auto definition = hardware.resolveEnum(enumeration, &site);
@@ -183,18 +214,17 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
       return failure();
     auto *context = builder.getContext();
     auto carrier = bits(context, definition->width);
-    auto loc = site.getLoc();
     auto toBits = [&](Value value) {
-      return make(builder, loc, ac::EnumToBitsOp::getOperationName(), {value},
+      return make(builder, site, ac::EnumToBitsOp::getOperationName(), {value},
                   {carrier})->getResult(0);
     };
     Value trueBits = toBits(yes);
     Value falseBits = toBits(no);
     Value selected =
-        make(builder, loc, ac::BitsSelectOp::getOperationName(),
+        make(builder, site, ac::BitsSelectOp::getOperationName(),
              {condition, trueBits, falseBits}, {carrier})->getResult(0);
     // Recover the nominal value without imposing membership on its carrier.
-    return make(builder, loc, ac::EnumFromBitsOp::getOperationName(), {selected},
+    return make(builder, site, ac::EnumFromBitsOp::getOperationName(), {selected},
                 {type, bits(context, 1)})->getResult(0);
   }
   if (auto structure = dyn_cast<ac::StructType>(type)) {
@@ -209,7 +239,7 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
       auto getField = [&](Value record) -> Value {
         if (auto constructed = record.getDefiningOp<ac::StructCreateOp>())
           return constructed->getOperand(ordinal);
-        return make(builder, site.getLoc(), ac::StructGetOp::getOperationName(),
+        return make(builder, site, ac::StructGetOp::getOperationName(),
                     {record}, {fieldType},
                     {builder.getNamedAttr("field", name)})->getResult(0);
       };
@@ -221,7 +251,7 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
         return failure();
       fields.push_back(*selected);
     }
-    return make(builder, site.getLoc(), ac::StructCreateOp::getOperationName(), fields,
+    return make(builder, site, ac::StructCreateOp::getOperationName(), fields,
                 {type})->getResult(0);
   }
   if (auto table = dyn_cast<ac::TableType>(type)) {
@@ -241,6 +271,7 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
     state.addAttribute("shape", table.getShape());
     state.addAttribute("operandSegmentSizes",
                        builder.getDenseI32ArrayAttr({2, 1}));
+    attachDebugOrigins(state, site);
     auto *block = &state.addRegion()->emplaceBlock();
     block->addArgument(ordinalType, site.getLoc());
     Value onTrue = block->addArgument(element, site.getLoc());
@@ -252,7 +283,7 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
                                           onTrue, onFalse, element, charge);
     if (failed(selected))
       return failure();
-    make(row, site.getLoc(), ac::YieldOp::getOperationName(), {*selected}, {});
+    make(row, site, ac::YieldOp::getOperationName(), {*selected}, {});
     return builder.create(state)->getResult(0);
   }
   return site.emitOpError("unsupported conditional value result type ") << type;
@@ -283,8 +314,8 @@ LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
 
 namespace {
 
-void foldStructuredGraphProjections(Block &graph,
-                                    ac::HardwareAnalysis &hardware) {
+LogicalResult foldStructuredGraphProjections(Block &graph,
+                                             ac::HardwareAnalysis &hardware) {
   llvm::SmallSetVector<Operation *, 8> work;
   for (auto projection : graph.getOps<ac::StructGetOp>())
     work.insert(projection);
@@ -304,14 +335,20 @@ void foldStructuredGraphProjections(Block &graph,
       if (replacement == get.getResult() ||
           replacement.getType() != get.getResult().getType())
         break;
-      for (Operation *user : get.getResult().getUsers())
+      SmallVector<Operation *> users(get.getResult().getUsers().begin(),
+                                     get.getResult().getUsers().end());
+      for (Operation *user : users) {
         if (user->getBlock() == &graph && isa<ac::StructGetOp>(user))
           work.insert(user);
+        if (failed(mergeDebugOrigins(*user, *get)))
+          return failure();
+      }
       get.getResult().replaceAllUsesWith(replacement);
       get.erase();
       break;
     }
   }
+  return success();
 }
 
 void eraseUnusedStructuredGraphValues(Block &graph) {
@@ -365,9 +402,12 @@ LogicalResult pruneRuleCaptures(Block &graph, Builder &builder) {
         auto key = std::make_pair(captures[index], get.getFieldAttr());
         auto [projection, inserted] = graphProjections.try_emplace(key, Value{});
         if (inserted)
-          projection->second = make(at, get.getLoc(), ac::StructGetOp::getOperationName(),
+          projection->second = make(at, *get, ac::StructGetOp::getOperationName(),
               {key.first}, {get.getResult().getType()},
               {at.getNamedAttr("field", key.second)})->getResult(0);
+        else if (failed(
+                     mergeDebugOrigins(*projection->second.getDefiningOp(), *get)))
+          return failure();
         Value captured = projection->second;
         auto [binding, added] = arguments.try_emplace(captured, captures.size());
         if (added) {
@@ -451,7 +491,8 @@ LogicalResult pruneUnusedStructuredRuleValues(ModuleOp package) {
     Block &graph = module.getBody().front();
     if (failed(pruneRuleCaptures(graph, builder)))
       return failure();
-    foldStructuredGraphProjections(graph, hardware);
+    if (failed(foldStructuredGraphProjections(graph, hardware)))
+      return failure();
     eraseUnusedStructuredGraphValues(graph);
     if (failed(pruneRuleResults(graph, builder)))
       return failure();

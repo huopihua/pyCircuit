@@ -1,6 +1,7 @@
 #ifndef ACIR_LIB_COMPILER_STRUCTUREDLINK_H
 #define ACIR_LIB_COMPILER_STRUCTUREDLINK_H
 
+#include "DebugInfo.h"
 #include "SourceUnit.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 
@@ -19,7 +20,9 @@ linkStructuredUnits(llvm::ArrayRef<StructuredLinkUnit> units,
                     llvm::StringRef top, ac::detail::EmitError emitError,
                     llvm::StringRef resetSemantics = "strict",
                     mlir::DictionaryAttr parameterOverrides = {},
-                    llvm::StringRef execution = {});
+                    llvm::StringRef execution = {},
+                    llvm::ArrayRef<SourceACIRDebugIdentityRange>
+                        debugIdentities = {});
 
 // Read-only admission of one already published Source ACIR body/interface pair.
 mlir::LogicalResult

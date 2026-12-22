@@ -1,5 +1,6 @@
 #include "StructuredLink.h"
 
+#include "DebugInfo.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "Dialect/ACIR/SourceProvenance.h"
@@ -292,9 +293,10 @@ bool isStructuredHandle(Type type) {
 class StructuredCloner {
 public:
   StructuredCloner(ModuleOp package, IRMapping &mapping,
-                   const llvm::StringMap<Operation *> &modules)
+                   const llvm::StringMap<Operation *> &modules,
+                   bool &hasDebugOrigins)
       : package(package), context(package.getContext()), mapping(mapping),
-        modules(modules) {
+        modules(modules), hasDebugOrigins(hasDebugOrigins) {
     captureBudget.setPhase("structured Method data captures");
   }
 
@@ -452,13 +454,22 @@ private:
       return source.emitOpError("ac.debug_origins must be an array");
     auto id = source.getAttrOfType<IntegerAttr>("ac.debug_operation_id");
     attrs.erase("ac.debug_operation_id");
-    if (!id)
+    if (!id) {
+      if (auto origins =
+              dyn_cast_or_null<ArrayAttr>(attrs.get("ac.debug_origins"));
+          origins && !origins.empty())
+        hasDebugOrigins = true;
       return success();
-    DictionaryAttr owner;
-    if (auto module = dyn_cast<ac::SourceModuleOp>(source))
-      owner = module.getSourceOwnerAttr();
-    else if (auto module = source.getParentOfType<ac::SourceModuleOp>())
-      owner = module.getSourceOwnerAttr();
+    }
+    DictionaryAttr owner =
+        source.getAttrOfType<DictionaryAttr>("ac.debug_source_owner");
+    attrs.erase("ac.debug_source_owner");
+    if (!owner) {
+      if (auto module = dyn_cast<ac::SourceModuleOp>(source))
+        owner = module.getSourceOwnerAttr();
+      else if (auto module = source.getParentOfType<ac::SourceModuleOp>())
+        owner = module.getSourceOwnerAttr();
+    }
     if (!owner) {
       auto unit = source.getParentOfType<ModuleOp>();
       if (!unit)
@@ -482,6 +493,7 @@ private:
     if (!llvm::is_contained(origins, identity))
       origins.push_back(identity);
     attrs.set("ac.debug_origins", builder.getArrayAttr(origins));
+    hasDebugOrigins = true;
     return success();
   }
 
@@ -801,6 +813,7 @@ private:
   MLIRContext *context;
   IRMapping &mapping;
   const llvm::StringMap<Operation *> &modules;
+  bool &hasDebugOrigins;
   ac::detail::SourceCheckBudget captureBudget{ac::HardwareSourceCheckLimits{}};
   DenseSet<Operation *> activeCaptures;
   DenseMap<Operation *, SmallVector<Value>> capturedValues;
@@ -809,9 +822,11 @@ private:
 
 class Linker {
 public:
-  Linker(ArrayRef<StructuredLinkUnit> units, ac::detail::EmitError emitError)
+  Linker(ArrayRef<StructuredLinkUnit> units, ac::detail::EmitError emitError,
+         ArrayRef<SourceACIRDebugIdentityRange> debugIdentities = {})
       : units(units), emitError(emitError),
-        context(units.front().body->getContext()), builder(context) {}
+        context(units.front().body->getContext()), builder(context),
+        debugIdentities(debugIdentities) {}
 
   LogicalResult verifyOnly() { return admit(/*requireOwningDefinitions=*/false); }
 
@@ -865,7 +880,8 @@ private:
         functions_(admitted.functions_), declarations_(admitted.declarations_),
         storageImports_(admitted.storageImports_),
         operationOwners_(admitted.operationOwners_), sourceSites_(admitted.sourceSites_),
-        constantSymbols_(admitted.constantSymbols_), admittedOwners_(admitted.admittedOwners_) {}
+        constantSymbols_(admitted.constantSymbols_), admittedOwners_(admitted.admittedOwners_),
+        debugIdentities(admitted.debugIdentities) {}
 
   FailureOr<OwningOpRef<ModuleOp>>
   buildSelection(ac::SourceModuleOp entry, StringRef resetSemantics,
@@ -1438,7 +1454,7 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_);
+    StructuredCloner cloner(*package_, mapping, modules_, hasDebugOrigins_);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
@@ -1469,7 +1485,7 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_);
+    StructuredCloner cloner(*package_, mapping, modules_, hasDebugOrigins_);
     OwningOpRef<ac::SourceModuleOp> queueStatus;
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
       auto captured = captureStructuredQueueStatus(module);
@@ -1639,7 +1655,9 @@ private:
       if (failed(closed) || failed(emitDefinition(closed->get().getOperation())))
         return failure();
     }
-    if (failed(inlineStructuredHelpers(*package_)) ||
+    if ((hasDebugOrigins_ &&
+         failed(verifyGFIRDebugOrigins(*package_, debugIdentities))) ||
+        failed(inlineStructuredHelpers(*package_)) ||
         failed(lowerStructuredValueUpdates(*package_)) ||
         failed(pruneUnusedStructuredRuleValues(*package_)))
       return failure();
@@ -1783,6 +1801,8 @@ private:
   unsigned nextIntegerSpecialization_ = 0;
   OwningOpRef<ac::SourceModuleOp> projectedRoot_;
   OwningOpRef<ModuleOp> package_;
+  ArrayRef<SourceACIRDebugIdentityRange> debugIdentities;
+  bool hasDebugOrigins_ = false;
 };
 
 } // namespace
@@ -1790,10 +1810,11 @@ private:
 FailureOr<OwningOpRef<ModuleOp>>
 linkStructuredUnits(ArrayRef<StructuredLinkUnit> units, StringRef top,
                     ac::detail::EmitError emitError, StringRef resetSemantics,
-                    DictionaryAttr parameterOverrides, StringRef execution) {
+                    DictionaryAttr parameterOverrides, StringRef execution,
+                    ArrayRef<SourceACIRDebugIdentityRange> debugIdentities) {
   if (units.empty())
     return emitError() << "structured link requires at least one Source ACIR unit";
-  Linker linker(units, emitError);
+  Linker linker(units, emitError, debugIdentities);
   return linker.run(top, resetSemantics, parameterOverrides, execution);
 }
 
@@ -1815,6 +1836,16 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
       profile.getValue() != "pycircuit-v1")
     return package.emitOpError()
            << "structured package requires gfir.contract=1 and pycircuit-v1";
+  if (Attribute raw = package->getAttr("ac.debug_sha256")) {
+    auto digest = dyn_cast<StringAttr>(raw);
+    if (!digest || digest.size() != 64 ||
+        !llvm::all_of(digest.getValue(), [](char value) {
+          return (value >= '0' && value <= '9') ||
+                 (value >= 'a' && value <= 'f');
+        }))
+      return package.emitOpError(
+          "ac.debug_sha256 must be a SHA-256 string");
+  }
   if (failed(verify(package.getOperation())))
     return failure();
 

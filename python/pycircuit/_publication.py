@@ -424,7 +424,13 @@ def _publish_artifact(
         fs.rename(paths.stage, paths.destination)
         fs.fault("after_destination_installed")
         _cancel_or_raise(cancel, "after_destination_installed")
-        _validate_artifact(paths.destination, expected_owner, validate, fs)
+        # The stage was strongly validated above while this exclusive lock was
+        # held.  Installing it is an atomic rename, so re-running an expensive
+        # semantic validator (which may launch a native compiler process) cannot
+        # establish anything new on the uninterrupted path.  Retain the cheap
+        # type/tree safety checks here; recovery, which cannot carry this
+        # in-process proof across an interruption, still validates in full.
+        _validate_artifact_shape(paths.destination, expected_owner, fs)
 
         journal["phase"] = "committed"
         _write_journal(paths, journal, fs)
@@ -433,13 +439,15 @@ def _publish_artifact(
     except Exception:
         authoritative = _read_journal(paths, fs)
         if authoritative is not None and authoritative["phase"] == "committed":
-            return _finish_committed(paths, authoritative, validate, fs)
+            return _finish_committed(
+                paths, authoritative, validate, fs, already_validated=True
+            )
         if not committed:
             _recover_locked(paths, validate, fs)
             raise
     cancel("after_committed")
 
-    return _finish_committed(paths, journal, validate, fs)
+    return _finish_committed(paths, journal, validate, fs, already_validated=True)
 
 
 def _recover_publication(
@@ -793,6 +801,24 @@ def _validate_artifact(
         ) from error
 
 
+def _validate_artifact_shape(
+    path: Path,
+    owner: Mapping[str, object],
+    fs: _PublicationFileSystem,
+) -> None:
+    """Check installed storage safety without repeating semantic validation."""
+
+    expected_kind = _artifact_kind(owner)
+    actual_kind = fs.kind(path)
+    if actual_kind != expected_kind:
+        raise _PublicationError(
+            f"publication artifact has type {actual_kind!r}, "
+            f"expected {expected_kind}: {path}"
+        )
+    if expected_kind == "directory":
+        fs.validate_plain_tree(path)
+
+
 def _validate_stable_artifact(
     path: Path,
     owner: Mapping[str, object],
@@ -985,11 +1011,19 @@ def _validate_restored(
 
 
 def _finish_committed(
-    paths: _Paths, journal: _Owner, validate: _Validator, fs: _PublicationFileSystem
+    paths: _Paths,
+    journal: _Owner,
+    validate: _Validator,
+    fs: _PublicationFileSystem,
+    *,
+    already_validated: bool = False,
 ) -> _PublicationResult:
     if fs.kind(paths.stage) is not None:
         raise _PublicationError("committed publication still has a stage artifact")
-    _validate_artifact(paths.destination, journal["owner"], validate, fs)
+    if already_validated:
+        _validate_artifact_shape(paths.destination, journal["owner"], fs)
+    else:
+        _validate_artifact(paths.destination, journal["owner"], validate, fs)
     if not journal["had_previous"] and fs.kind(paths.previous) is not None:
         raise _PublicationError("new committed publication has previous output")
     try:

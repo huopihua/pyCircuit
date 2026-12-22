@@ -33,7 +33,7 @@ DebugOccurrence 检查、occurrence/target/排序/ID/引用解析）都放在**�
 | 阶段 | 侵入点（唯一允许的改动） |
 | --- | --- |
 | ACIR | 仅在 `compileStructuredPythonSourceUnit`（`SourceUnit.cpp`）内、`stripStructuredProvenance` 之前，插入条件调用：`if (emitDebug) debug = collectSourceACIRDebug(...)`（以及标准失败传播）。这是拿到 strip 前 StaticExpr 来源的唯一可靠方式。operation ID 的确定性 pre-order 分配、debug 文本收集与 `ac.debug_sha256` 绑定全部封装在该接口内部，调用者不得自行分配 ID 或复刻遍历顺序。 |
-| GFIR | 仅在 `linkStructuredUnits()` 成功返回后，于 `link.cpp` 工具层插入**一行**调用 `collectGFIRDebug(...)`。 |
+| GFIR | 在 `linkStructuredUnits()` 成功返回后，于 `link.cpp` 工具层条件调用 `collectGFIRDebug(...)`，并将返回文本的 SHA-256 作为 `ac.debug_sha256` 写入 GFIR package；不得在此内联收集、序列化或校验逻辑。 |
 | HWIR | 仅在 `emit.cpp` 的 target 分支之前，插入**一行** target 无关的 `collectHWIRDebug(...)` 调用。 |
 
 约束：
@@ -41,11 +41,12 @@ DebugOccurrence 检查、occurrence/target/排序/ID/引用解析）都放在**�
 - `collectSourceACIRDebug` / `collectGFIRDebug` / `collectHWIRDebug` 以及其全部实现，都必须
   定义在**新增文件**里（例如 `compiler/lib/Compiler/DebugInfo*.{h,cpp}`），不得把逻辑
   内联进 `SourceUnit.cpp` / `StructuredLink.cpp` / `emit.cpp` 的现有函数体。
-- 现有文件只允许增加**上述调用点 + 相应 include + 参数/返回值的传递**，不得改动
-  现有 IR 语义、现有函数主体逻辑或现有产物的字节。
+- 现有文件只允许增加**上述调用点 + 相应 include + 参数/返回值/绑定摘要的传递**，
+  不得改动现有硬件语义；开启 debug 时 GFIR package 增加绑定摘要，因此 artifact 字节及
+  design hash 按合同变化，关闭 debug 时保持原字节。
 - **参数/返回值传递路径**：ACIR 阶段的 debug 内容通过扩展 `SourceUnitArtifacts`
   结构体（`SourceUnit.h`）新增一个可选 debug 字段返回，`compileStructuredPythonSourceUnit`
-  （`SourceUnit.cpp:418`，当前签名为 `(ModuleOp transport, DictionaryAttr sourceOwner,
+  （`compileStructuredPythonSourceUnit`，当前签名为 `(ModuleOp transport, DictionaryAttr sourceOwner,
   const SourceHeaderRegistry &headers, EmitError emitError)`）新增一个布尔 `emitDebug`
   入参用于开关；GFIR/HWIR 阶段的 collector 各自新增函数，由 `link.cpp` / `emit.cpp`
   的调用点直接接收返回值，无需改动既有函数签名之外的语义。
@@ -82,7 +83,7 @@ HWIR 三个阶段。三个阶段均按同一顺序展开：先确定输入和挂
   | --- | --- | --- | --- |
   | MLIR Location（`op.getLoc()`） | 有 | 保留（`replaceLocs=false`） | 保留/透传 |
   | `location` 字典（StaticExpr/参数上的结构化 span） | 有 | 部分擦除 | 重新合成 `line=1` 占位 |
-  | `origin`（Occurrence） | 有 | 大面积擦除（`SourceUnit.cpp:259`） | 重新合成空 `ast_path=[]` |
+  | `origin`（Occurrence） | 有 | 大面积擦除（`stripStructuredProvenance`） | 重新合成空 `ast_path=[]` |
 
 - 结论：当前只有 MLIR Location 稳定贯穿三阶段；`location` 字典和 `origin`
   在 ACIR→GFIR 之后逐步失真或丢失。
@@ -92,10 +93,10 @@ HWIR 三个阶段。三个阶段均按同一顺序展开：先确定输入和挂
 `SourceProvenance.h` 的 `encodeAuthoredSites` / `readAuthoredSites` 把**精选的、
 跨阶段保留的 authored 语义站点**编码进顶层 `ac.source_sites` 属性：
 
-- `PythonImportRecords.cpp:5319` — ACIR 编译时写入
-- `StructuredLink.cpp:1630` — GFIR 链接时维护/合并
-- `LowerStructured.cpp:607` — GFIR→HWIR 时整体复制
-- `FinalSourceMap.cpp:409`、`HardwareEmitVerilogFaults.cpp` — HWIR 读取
+- `PythonImportRecords.cpp` 的 `encodeAuthoredSites` 调用点 — ACIR 编译时写入
+- `StructuredLink.cpp` 的 `attachSourceSites` — GFIR 链接时维护/合并
+- `LowerStructured.cpp` 的 `ac.source_sites` 复制点 — GFIR→HWIR 时整体复制
+- `FinalSourceMap.cpp` 与 `HardwareEmitVerilogFaults.cpp` 的读取点 — HWIR 读取
 
 覆盖的站点是**特定语义操作**（module、instance/state placement、rule、control、
 expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticExpr**。
@@ -127,11 +128,34 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 
 ### 统一 schema（唯一确定，无备选）
 
-顶层对象只允许且必须包含四个字段：`kind`、`stage`、`sources`、`records`。
+顶层对象只允许且必须包含五个字段：`keys`、`kind`、`stage`、`sources`、`records`。
 `kind` 固定为 `"pycircuit-debug-info"`；`stage` 只允许 `"acir"`、`"gfir"`、
-`"hwir"`；`sources` 和 `records` 都必须是数组。未知顶层字段必须拒绝。每条 record
-必须有 `source` 字段，其值按下述阶段规则为整数索引或 `null`，**不做
-"record 自带 owner"的备选方案**。
+`"hwir"`；`sources` 和 `records` 都必须是数组；`keys` 是字段名图例（见下）。
+未知顶层字段必须拒绝。每条 record 必须有 `source` 字段，其值按下述阶段规则为整数
+索引或 `null`，**不做 "record 自带 owner"的备选方案**。
+
+### 字段名缩写与 key 图例（合同）
+
+record 的字段名在文档里重复出现几十次，是体积的主要来源：一个 54 op 的设计上，
+仅字段名就占文档的 36%。因此**每条 record 的字段名一律使用缩写**，而完整名称由
+顶层 `keys` 对象给出一次。`keys` 必须逐字等于下表，validator 拒绝任何改写：
+
+| 线上 key | 文档名 | 线上 key | 文档名 |
+| --- | --- | --- | --- |
+| `an` | `anchor` | `id` | `authored_site_id` |
+| `ao` | `acir_origins` | `k` | `record_kind` |
+| `asr` | `authored_site_ref` | `ld` | `location_dict` |
+| `i` | `operation_id` | `ml` | `mlir_location` |
+| `oc` | `occurrence` | `op` | `operation` |
+| `org` | `origin` | `s` | `source` |
+| `tg` | `target` | | |
+
+本文件其余部分按**文档名**描述字段；写入文件的 JSON 使用上表的线上 key。
+`sources` 项（`package`/`path`）与 `location_dict`/`occurrence` 的**内部**键名
+只在文档里出现少数几次，因此保留完整拼写，不缩写。
+
+图例使单个文件保持自解释：只拿到 `debug.json` 的读者可以从 `keys` 还原每个缩写，
+不需要外部文档或 IR 编码知识。
 
 各阶段 `source` 字段的取值规则，分别在"ACIR 阶段 / GFIR 阶段 / HWIR 阶段"三节中规定。
 共同的约束如下：
@@ -149,12 +173,19 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
    - `source`（整数或 null；ACIR 按当前 unit owner 规则、GFIR 按 op 自身 owner
      属性规则、HWIR 按最终 owner 规则决定）；
    - `operation`（op 的 MLIR 名字，如 `"ac.source.state"`）；
+   - `location_dict`（可选，结构化 JSON；仅 HWIR 阶段）：op 自身携带的
+     `ac.location` 已验 span，即 authored Python 位置。它与 `mlir_location` 相互独立；
+     没有该属性的 op 不输出字段；
    - `mlir_location`（可选，string 或 null）：仅 `UnknownLoc` 时字段缺失；
      `FileLineColLoc`/`FileLineColRange` 时为 string；其他 Location 时为 null；
+     若该位置只是解析 artifact 得到的文件回退位置（文件名等于输入 artifact），按
+     `UnknownLoc` 处理，**字段缺失**，以免把 artifact 坐标当成 debug 位置；
    - `occurrence`（可选，递归 JSON object；仅 HWIR 阶段，见下）；
-   - `acir_origins`（GFIR 必填；其他阶段禁止）：排序、去重后的数组，每项严格为
+   - `acir_origins`（GFIR 必填；HWIR 可选；ACIR 禁止）：排序、去重后的数组，每项严格为
      `{ "source": uint32, "operation_id": uint32 }`，引用相应 source unit 的 ACIR debug
-     operation identity；linker 合成且没有直接 ACIR 来源的 op 输出空数组；
+     operation identity；linker 合成且没有直接 ACIR 来源的 op 输出空数组。HWIR 只在
+     `link --from-gfir --carry-debug-identities` 显式请求、且 GFIR 目录登记了 debug
+     sidecar 时携带，用于 operation 级回溯；缺失时字段省略，不得猜测；
    - `authored_site_ref`（可选，uint32；仅 GFIR/HWIR 阶段，引用同文件
      `authored_site.authored_site_id`；无显式 `ac.source_site`/`ac.control_site` 证据时
      字段缺失）。
@@ -178,9 +209,10 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 - ACIR 只允许 `operation`、`static_expr`、`authored_site`；
 - GFIR 只允许 `operation`、`authored_site`；
 - HWIR 只允许 `operation`、`authored_site`；
-- `operation.acir_origins` 仅 GFIR 阶段出现且必填；数组按 `(source,operation_id)`
-  严格递增，禁止重复；
+- `operation.acir_origins`：GFIR 必填、HWIR 可选、ACIR 禁止；数组按
+  `(source,operation_id)` 严格递增，禁止重复；HWIR 缺省表示没有可用的 GFIR sidecar；
 - `operation.occurrence` 仅 HWIR 阶段出现；
+- `operation.location_dict` 仅 HWIR 阶段出现；
 - `operation.authored_site_ref` 仅 GFIR/HWIR 阶段出现；
 - `static_expr` record **仅 ACIR 阶段**出现。
 
@@ -341,57 +373,40 @@ uint32。segment 不允许额外字段。block argument 必须使用完整路径
 
 ```json
 {
+  "keys": {"an":"anchor","ao":"acir_origins","asr":"authored_site_ref","i":"operation_id","id":"authored_site_id","k":"record_kind","ld":"location_dict","ml":"mlir_location","oc":"occurrence","op":"operation","org":"origin","s":"source","tg":"target"},
   "kind": "pycircuit-debug-info",
-  "stage": "acir",
-  "sources": [
-    {"package": "pkg.a", "path": "a.py"}
-  ],
   "records": [
+    {"i": 0, "k": "operation", "ml": "loc(\"a.py\":3:8)", "op": "ac.source.state", "s": 0},
     {
-      "record_kind": "operation",
-      "operation_id": 0,
-      "source": 0,
-      "operation": "ac.source.state",
-      "mlir_location": "loc(\"a.py\":3:8)"
+      "i": 0,
+      "k": "static_expr",
+      "ld": {"path": "a.py", "line": 3, "column": 8, "end_line": 3, "end_column": 15},
+      "org": {"site": {"definition": "@Top", "ast_path": [{"kind": "index", "value": 1}]}, "expansion": []},
+      "s": 0,
+      "tg": [{"kind": "attribute", "name": "initial"}, {"kind": "field", "name": "width"}]
     },
     {
-      "record_kind": "static_expr",
-      "operation_id": 0,
-      "source": 0,
-      "target": [
-        {"kind": "attribute", "name": "initial"},
-        {"kind": "field", "name": "width"}
-      ],
-      "origin": {
-        "site": {"definition": "@Top", "ast_path": [{"kind": "index", "value": 1}]},
-        "expansion": []
-      },
-      "location_dict": {
-        "path": "a.py", "line": 3, "column": 8, "end_line": 3, "end_column": 15
-      }
-    },
-    {
-      "record_kind": "authored_site",
-      "authored_site_id": 0,
-      "source": 0,
-      "operation": "ac.rule",
-      "origin": {
-        "site": {"definition": "@Top", "ast_path": [{"kind": "index", "value": 2}]},
-        "expansion": []
-      },
-      "location_dict": {
-        "path": "a.py", "line": 9, "column": 5, "end_line": 9, "end_column": 20
-      },
-      "anchor": "update"
+      "an": "update",
+      "id": 0,
+      "k": "authored_site",
+      "ld": {"path": "a.py", "line": 9, "column": 5, "end_line": 9, "end_column": 20},
+      "op": "ac.rule",
+      "org": {"site": {"definition": "@Top", "ast_path": [{"kind": "index", "value": 2}]}, "expansion": []},
+      "s": 0
     }
-  ]
+  ],
+  "sources": [{"package": "pkg.a", "path": "a.py"}],
+  "stage": "acir"
 }
 ```
 
-> 示例仅覆盖 `FileLineColLoc` 有值的情况。`operation` record 的 `mlir_location` 还有两种
-> 合法形态未在上例展示：op 是 `UnknownLoc` 时该字段**整项缺失**；op 是 fused/callsite/
-> 其他不可表示 location 时该字段为 `null`。实现者不得因示例而假设 `operation` record
-> 总是携带 `mlir_location` 字符串。
+> 示例仅覆盖 `FileLineColLoc` 有值的情况。`operation` record 的 `mlir_location`（线上
+> key `ml`）还有两种合法形态未在上例展示：op 是 `UnknownLoc` 时该字段**整项缺失**；
+> op 是 fused/callsite/其他不可表示 location 时该字段为 `null`。实现者不得因示例而
+> 假设 `operation` record 总是携带 `mlir_location` 字符串。
+
+> 示例按 canonical 规则展开以便阅读；实际文件是紧凑输出（无缩进、key 按 UTF-8 字节序），
+> 顶层顺序为 `keys`、`kind`、`records`、`sources`、`stage`。
 
 ## ACIR 阶段（`pycircuit compile`）
 
@@ -408,7 +423,7 @@ uint32。segment 不允许额外字段。block argument 必须使用完整路径
 #### StaticExpr 的完整遍历范围（不只属性树）
 
 StaticExpr 不只存在于 operation attributes/properties，还嵌在**类型**里。但要区分
-两种宽度形态（`ACIRPacketTypes.cpp:146-160`）：
+两种宽度形态（见 `ACIRPacketTypes.cpp` 的 `BitsType` 宽度构造）：
 
 - **字面量宽度**（如 `bits[8]` 的 `8`）：importer 直接构造 `MathIntAttr`
   （`PythonImportAggregates.inc` 的 `Importer::bits(uint64_t, ...)`），**不生成
@@ -418,7 +433,7 @@ StaticExpr 不只存在于 operation attributes/properties，还嵌在**类型**
   才会产出 `static_expr` record。
 
 `BitsType` 的 `getWidthSpec()` 返回 `Attribute`（`MathIntAttr` 或 `StaticExprAttr` 二选一，
-见 `StateDeclarationContracts.cpp:189` 的 `dyn_cast_or_null<StaticExprAttr>`）。collector
+见 `StateDeclarationContracts.cpp` 中对 `dyn_cast_or_null<StaticExprAttr>` 的检查）。collector
 只在遇 `StaticExprAttr` 且带 origin/location 时才收集，因此遍历必须覆盖：
 
 1. operation attributes 与 properties；
@@ -430,8 +445,8 @@ StaticExpr 不只存在于 operation attributes/properties，还嵌在**类型**
 
 ### 收集挂载点（必须在 strip 之前、且只能在 native 函数内部收集）
 
-`compileStructuredPythonSourceUnit()`（`SourceUnit.cpp:418`）**内部**第 472 行
-`stripStructuredProvenance(*body)` 之后才返回 body。公开 native `source-unit`
+`compileStructuredPythonSourceUnit()` **内部**、`stripStructuredProvenance(*body)`
+之后才返回 body。公开 native `source-unit`
 工具拿到的是**已 strip 的结果**，外部 Python driver 在该点无法恢复那些
 StaticExpr 内嵌来源属性。
 
@@ -480,10 +495,22 @@ body/GFIR 后继的 op；
 缺失、过期或错配时 link 失败且不得发布 GFIR。
 普通 link 不读取也不依赖 ACIR debug。
 
+linker 仅在实际生成了 `ac.debug_origins` 时执行转换前预检，不为完全没有 debug
+identity 的普通输入额外遍历最终 GFIR。预检必须在任何会排序、合并或删除 origin 的
+转换之前完成，并验证每个 owner 属于 `ac.source_units`、`operation_id` 可表示为
+`uint32`、单个数组内无重复；请求 `--emit-debug-info`、因而已有逐项验证过的 ACIR
+sidecar inventory 时，还必须验证每个 ID 小于对应 sidecar 的 operation count。
+
 linker 在 ACIR→GFIR 转换过程中显式传播 `(SourceOwner, ACIR operation_id)`；不得在
 link 完成后依据 location、symbol、operation name、AST path 或 authored-site inventory
 反向猜测。一个 ACIR op 可成为多个 GFIR op 的来源，一个 GFIR op 也可记录多个已排序、
 去重的 ACIR origins；没有直接 ACIR 来源的 linker 合成 op 明确输出空数组。
+纯 helper 内联时，派生 GFIR op 的 origins 必须是 helper 定义内部源 op 与当前调用栈
+全部 `func.call` origins 的并集；嵌套调用由内到外全部保留，随后按
+`(SourceOwner, operation_id)` 排序、去重。同一 helper 在不同调用点展开时共享定义
+origin，但分别携带各自的调用点 origin。该规则同样覆盖 helper 控制流展开产生的
+select/get/create/map 等辅助 operation。剪枝将多个来源折叠到同一个存活 operation 时，
+存活 operation 必须合并所有被删除 operation 的 origins，不能只保留首个来源。
 
 `StructuredLink.cpp` 的 `buildPackage()` 在 `return success()` 前的实际顺序是：
 
@@ -525,6 +552,9 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`933`）内部�
   `acir_origins`，owner 只按 op 自身属性解析，有显式 site 引用时包含
   `authored_site_ref`）；② 多 SourceOwner 的最终 `authored_site` records；不输出
   `static_expr`，也不从已 strip 的 GFIR 重新推断 StaticExpr provenance。
+- GFIR op 的 `mlir_location` 只有在文件名与 `ac.source_units` 中某个 source path
+  精确匹配时才允许输出；重新解析临时 `*.body.acir` 得到的 artifact 坐标按无位置
+  处理并省略字段，不得泄漏临时目录或把 artifact 行号冒充 Python 位置。
 - `operation_id` 按最终 GFIR package 的确定性前序遍历从 0 连续分配；跨阶段或跨文件
   不保证一致。
 - 最终 GFIR 遍历只负责枚举存活 op、分配 GFIR identity 并序列化 linker 已建立的
@@ -533,22 +563,41 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`933`）内部�
 ### 文件命名与登记
 
 - 导出 `<dir>/debug.json`（单文件）；闭包内所有 SourceOwner 汇总为 1 个文件。
-- `gfir.json` 增加可选 debug descriptor（path + sha256），**debug 不进入 IR 内容
-  hash**，但仍受目录闭合校验 + 自身摘要校验。
+- `gfir.json` 增加可选 debug descriptor（path + sha256）；debug records 不进入 IR，
+  但其 `ac.debug_sha256` 绑定摘要进入 GFIR artifact，因而受 design hash 保护；旁路文件
+  仍受目录闭合校验和自身摘要校验。
 
 ## HWIR 阶段（`pycircuit emit`）
 
 ### 输入与收集挂载点（target 分支之前，target 无关）
 
 输入：降级后仍存活的 `getLoc()`/`ac.origin`/`occurrence`，加上整体复制的
-`ac.source_sites`（`LowerStructured.cpp:607`）。debug exporter 位于 target 分支之前
+`ac.source_sites`（由 `LowerStructured.cpp` 的复制点保留）。默认的 `--from-gfir`
+不携带任何私有 identity，因此 final 字节与"从未启用 debug"的产物一致。只有在
+`--from-gfir --carry-debug-identities` 显式请求、且 GFIR 目录登记了 debug descriptor
+时，才会校验该 sidecar、按 GFIR `operation_id`（前序，打印/解析保序）把 `acir_origins`
+贴回解析后的 op，再交给 `--gfir-to-hwir` 传播；此时 final 有意携带私有
+`ac.debug_origins` 供后续 emit 导出，它不参与任何语义或 lowering 决策，
+`--verify-only` 照常接受。缺少 GFIR debug 信息时该开关报错，不得静默降级为"无来源"。
+debug exporter 位于 target 分支之前
 或作为 target 无关的共享步骤，确保相同 final HWIR 的 C++ 与 Verilog debug canonical
-字节相同。
+字节相同。该一致性只在两个 backend 都能发射的设计上可验证：Verilog 尚未实现
+expect/observe 的 instrumentation（见"records 收集内容"末条），因此含观测的设计目前
+只走 C++，其 debug 内容没有 Verilog 对照。
 
 backend 在 HWIR op 上报告可归因的失败时，必须优先用显式 `ac.source_site`/
 `ac.control_site` 从 `ac.source_sites` 解析 authored Python location；无显式引用时才使用
 已验证的 `ac.location`，两者都不存在时才回退到内部 MLIR location。该诊断定位不依赖
 emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 或临时 artifact 位置。
+
+physical fault metadata 遵循同一规则：guarded 区域内创建的 control carrier（以及 guard
+谓词本身）继承该 guard 的 `ac.control_site`，使 fault 的 `source` 指向 authored 站点；
+没有 authored site 的合成 control 线必须把 `source` 记为 `null`，不得回退到 artifact
+路径或模拟器输入名。
+
+final artifact（`ac.stage = "final"`）必须携带 `ac.source_sites`。缺失时 HWIR exporter
+报错，不得发布空 `authored_site` inventory —— 那会让"设计没有站点"与"站点表被丢弃"
+无法区分。
 
 ### source 规则
 
@@ -558,7 +607,10 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
   始终来自 `ac.source_sites`，**必有整数 `source`**。
 - HWIR operation 的 owner 只从该 op 自身读取，不沿父 op 链继承：`ac::ModuleOp`
   读取 `source_owner`，`StructOp`/`EnumOp` 读取 `ac.source_owner`，其他 op 的
-  `source` 一律为 `null`。相关属性缺失时同样输出 `source: null`；属性存在时，其
+  `source` 一律为 `null`。**只有这三类 op 参与 owner 解析**：其他 op 即使携带
+  `source_owner`（例如 `ac.module.import` 指向 `pycircuit.__builtins__`）也输出
+  `null`，且不参与 `ac.source_units` 清单校验——这是有意的收窄，不是遗漏。
+  相关属性缺失时同样输出 `source: null`；属性存在时，其
   SourceOwner 必须与 `ac.source_units` 中一项完全相等，并以该项下标作为 `source`，
   否则 exporter 报错且不发布 debug 文件。同一 op 正常路径不会同时具有
   `source_owner` 与 `ac.source_owner`；作为异常输入防御，若两者同时存在且值不同，
@@ -577,7 +629,17 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
 - **数据模型与统一 schema 一致**：HWIR debug 也走顶层 `sources` + `records`
   结构，使用两种 `record_kind`（HWIR 无 `static_expr`）：
   - `operation`：HWIR op 当前**实际存在**的来源字段，**丢失则不猜、不补**。
-    - `mlir_location`：op 的 `getLoc()`，缺失则字段缺失、不可表示则 `null`；
+    - `acir_origins`（可选）：GFIR sidecar 提供、由 lowering 传播的 ACIR identity。
+      它让 HWIR op 能直接 join 到 ACIR operation record（而不只是 authored site）；
+      没有对应 GFIR 语句的合成 op 不携带该字段；
+    - `location_dict`：op 自身携带的已验 span（authored Python 位置）。观测使用
+      `ac.location`，check 使用其注册的 `location`；两者必须是 `verifySourceSpan`
+      接受的五字段 span。这是 v1 中**每条可归因 HWIR op 都能拿到的源码位置**；
+      没有这两个属性的 op 不输出字段；
+    - `mlir_location`：op 的 `getLoc()`；缺失则字段缺失、不可表示则 `null`；
+      若它只是解析 artifact 得到的文件回退位置（文件名等于输入 artifact），按
+      "无位置"处理、字段缺失，避免导出 `<stdin>` 或 artifact 行号，也保证同一 final
+      内容无论从 stdin 还是文件路径输入都产生相同字节；
     - `occurrence`：从 op 的 `ac.origin` 或 `occurrence` 属性取得，**作为独立可选
       字段 `occurrence` 输出**（递归 JSON object）。选择规则唯一固定为：仅有其中
       一个属性时输出该属性；两者都存在且值相等时输出该共同值；两者都存在但值不等
@@ -598,16 +660,33 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
       record 的 `source` 非 null 时与目标记录的 `source` 相同，以及被引用记录的
       `operation` 属于 `ac.expect`、`ac.observe`、`ac.control` 之一；operation record
       的 `source` 为 null 时不从引用目标反推 owner。
+    - **显式引用通道覆盖 observe、expect 与 control carrier**：lowering 把 GFIR
+      effect 的 `source_site` 传播到 HWIR observe 与 assert check，不再要求
+      `ac.observation_id.flattened_owner`；`flattened_owner` 只决定观测的注册位置,
+      不是携带引用的前提。control site 由 lowering 附着到 guard/if 谓词的合法 HWIR
+      carrier（`bits.compare`/`bits.unary`/`bits.binary`/`bits.select`）上；谓词是块
+      参数时没有 carrier，该 guard 不带 control 引用。ACIR 的
+      `verifySourceEffectSpan` 要求引用解析到同 kind 的 authored 行、该行的 span 与
+      op 的 `ac.location` 完全相等，且属于 `ac.source_units` 中的 lexical owner，
+      否则拒绝。因此 `authored_site_ref` 与 `location_dict` 对同一条观测/check 给出
+      同一 authored 站点。
   - `authored_site`：直接从顶层 `ac.source_sites` 解码的源端 inventory
-    （字段同 GFIR 阶段的 `authored_site`，含可选 `anchor`）。
+    （字段同 GFIR 阶段的 `authored_site`，含可选 `anchor`）。inventory 中暂时没有
+    任何 operation 引用的行是合法的，不得据此裁剪。
 - **不保证每个 HWIR op 都有 authored provenance**：
-  - 通用 lowering（`LowerStructured.cpp:336`）主要复制属性，但 instance 的
-    `occurrence` 会**合成新值**（`LowerStructuredClocked.cpp:1102`
+  - 通用 lowering 主要复制属性，但 instance 的
+    `occurrence` 会**合成新值**（`LowerStructuredClocked.cpp` 的
     `occurrence("child", graphOperations.size())`）；
   - `getLoc()` 可能是 unknown / compound location，按上文映射为 `null` 或字段缺失。
 - **v1 不做推测性反向映射**：`authored_site_ref` 只来自显式 `ac.source_site` 或
   `ac.control_site`；不依据 location/symbol/空 ast_path 猜测 HWIR↔ACIR 对应。
 - `ac.source_sites` 是「源站点表」，不是「HWIR op → 源 op」的反向索引。
+- **体积**：`debug.json` 随 op 数线性增长。字段名缩写前，一个 54 op 的 HWIR 设计上它是
+  `generated.json` 的约 8 倍，其中 36% 是重复的字段名；缩写后同一文档从 14,482 B 降到
+  10,402 B（−28%）。`authored_site` inventory 仍与 final artifact 里的 `ac.source_sites`
+  重复，这是保持单文件自包含的既定代价。调优必须保持既有字段语义与离线可读性，
+  **不得为了体积裁剪 operation record、不得让文档依赖外部 artifact，也不得改用需要解码
+  步骤的压缩承载**；把 location 重新推断回 artifact 坐标同样禁止。
 
 ### 文件命名与登记
 
@@ -635,7 +714,9 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
 - `link --from-gfir` 只做重载降级，**不应凭空补 GFIR debug**（GFIR debug 只由
   `link --target gfir` 阶段产生）。若输入 `gfir.json` 已登记 debug descriptor，
   `--from-gfir` 必须在读取快照时验证 debug 文件存在、路径安全、sha256、schema 和
-  canonical 字节；验证成功后 final lowering 仍只消费 `design.gfir.mlir`，不得依赖
+  canonical 字节，并将 sidecar 的 `sources`、确定性前序 operation ID/name、最终
+  authored-site inventory 及每个 op 的 site 引用与 `design.gfir.mlir` 联合校验；验证
+  成功后 final lowering 仍只消费 `design.gfir.mlir`，不得依赖
   debug 内容决定任何语义或 lowering 结果。旧 package 未登记 debug 时保持合法。
 
 ### link 各 target 组合的行为（必须定义）
@@ -666,7 +747,7 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
 | 产物 | 现状约束 | 变更 |
 | --- | --- | --- |
 | ACIR `unit.json` | `files` 只允许 `{body, interface, depfile}`（`_source_unit_files.py`） | 增加可选 `"debug": "<stem>.acir.debug.json"`，**不套用 role 体系** |
-| GFIR `gfir.json` | 目录严格限定 `design.gfir.mlir` + `gfir.json`（`_driver.py` 闭合校验） | 增加可选 debug descriptor（path + sha256），**debug 不进入 IR 内容 hash**，但仍受目录闭合校验 + 自身摘要校验 |
+| GFIR `gfir.json` | 目录严格限定 `design.gfir.mlir` + `gfir.json`（`_driver.py` 闭合校验） | 增加可选 debug descriptor（path + sha256）；debug records 保持旁路，GFIR package 仅保存 `ac.debug_sha256` 绑定摘要，并受目录闭合校验 + 自身摘要校验 |
 | emit `generated.json` | `files[].role` 是闭合集合（`_generated_bundle.py` 的 `_GENERATED_ROLES`） | 保留现有 `role="source-map"`，并增加 `role="debug"`；HWIR debug 聚合文件不属于任何 source_group |
 
 - debug 内容**不决定** ACIR/GFIR/HWIR 的硬件语义、验证结论或 lowering 结果；但当
@@ -682,6 +763,9 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
   规则。Python 不重复实现 occurrence、target、排序、ID 或引用语义，只负责路径安全、
   文件集闭合、descriptor/role、sha256、原子发布，并调用 native verify-only 入口验证
   debug 内容。
+- emit 发布前由 Python 复核：debug 文档的 `stage` 必须为 `hwir`，其 `sources` 必须与
+  receipt 的 `source_groups` owner 按 `(package,path)` UTF-8 字节序逐项相等。native
+  `--verify-debug-info` 只看到文档本身，无法完成这项跨文件绑定。
 - emit v1 继续发布现有的每 SourceOwner `role="source-map"` 文件；新的聚合
   `role="debug"` 与它们并存，不替代、不改写现有 source-map schema。每个 emit bundle
   在开启开关时必须且只能有一份 `role="debug"`，关闭时不得出现。该聚合文件不进入
@@ -694,7 +778,11 @@ emit 阶段是否请求输出 `debug.json`，不得向用户退化为 `<stdin>` 
 加入 debug 后需明确：
 
 - debug 作为**独立可选 descriptor**（`{"path": "debug.json", "sha256": "..."}`）；
-- debug **不进入** `design.gfir.mlir` 的 IR 内容 hash；
+- debug records **不进入** `design.gfir.mlir`；开启 debug 时，package 仅增加
+  `ac.debug_sha256` 字符串，用于把旁路文件的完整 canonical 字节绑定到该 GFIR。
+  该摘要不参与硬件语义或 lowering，但作为 IR 文本的一部分自然受 design hash 保护；
+- 即使只对裸 `design.gfir.mlir` 执行 `--verify-only`、没有 sidecar 可供内容比对，
+  `ac.debug_sha256` 也必须是恰好 64 个小写十六进制字符；
 - 但 debug 文件本身**仍受发布目录闭合校验**，且用自身 sha256 校验完整性；
 - 旧 manifest（无 debug 字段）必须保持兼容（可选字段缺失 = 未开启 debug）。
 - 否则「debug 不参与语义验证」和「manifest 登记」的边界不清。

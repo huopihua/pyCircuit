@@ -40,6 +40,23 @@ inline mlir::LocationAttr decodeAuthoredLocation(mlir::StringAttr path,
   return mlir::FileLineColRange::get(path, values[0], values[1], values[2], values[3]);
 }
 
+// A parsed artifact gives every operation the input file's location, so an
+// operation without an explicit `loc` reports the artifact path and the line it
+// occupies there. That fallback is neither authored nor stable across input
+// modes, so callers must treat it as "no authored location".
+inline bool isArtifactSourceLocation(mlir::Location location,
+                                     mlir::Location artifact) {
+  auto filename = [](mlir::Location value) -> mlir::StringAttr {
+    if (auto range = mlir::dyn_cast<mlir::FileLineColRange>(value))
+      return range.getFilename();
+    if (auto point = mlir::dyn_cast<mlir::FileLineColLoc>(value))
+      return point.getFilename();
+    return {};
+  };
+  auto left = filename(location), right = filename(artifact);
+  return left && right && left == right;
+}
+
 struct AuthoredSiteReference {
   mlir::LocationAttr location;
   mlir::FlatSymbolRefAttr definition;

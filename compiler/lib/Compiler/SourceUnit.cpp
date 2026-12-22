@@ -254,6 +254,7 @@ void stripStructuredProvenance(ModuleOp module) {
     return DictionaryAttr::get(dictionary.getContext(), fields);
   });
   module->walk([&](Operation *operation) {
+    operation->removeAttr("ac.debug_source_owner");
     // Final verification uses the authored occurrence to identify restricted
     // four-state observers and prove their results only reach diagnostics.
     if (!operation->hasAttr("ac.verification_observer"))

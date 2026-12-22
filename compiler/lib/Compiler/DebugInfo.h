@@ -18,6 +18,16 @@ struct SourceACIRDebugIdentityRange {
   uint64_t operationCount;
 };
 
+// Canonical private GFIR provenance order: source owner first, then the ACIR
+// operation identity within that source. Inputs have passed origin preflight.
+bool gfirDebugOriginLess(mlir::Attribute left, mlir::Attribute right);
+
+// Validate private ACIR-to-GFIR identity arrays before linker transformations
+// sort, merge or erase them.
+mlir::LogicalResult verifyGFIRDebugOrigins(
+    mlir::ModuleOp package,
+    llvm::ArrayRef<SourceACIRDebugIdentityRange> acirIdentities = {});
+
 // Collect the ACIR stage sidecar. Assigns `ac.debug_operation_id` to every
 // operation in deterministic pre-order, serializes the collected document and,
 // on success, stores its `ac.debug_sha256` on the unit. The unit is therefore
@@ -56,6 +66,14 @@ mlir::FailureOr<uint64_t>
 validateSourceACIRDebugAgainstUnit(llvm::StringRef text, mlir::ModuleOp unit,
                                    mlir::DictionaryAttr sourceOwner,
                                    ac::detail::EmitError emitError);
+
+// Bind a canonical GFIR sidecar to the published package whose final pre-order
+// operation inventory it describes. Provenance payloads remain sidecar-only;
+// the package carries only their digest, plus the IR fields independently
+// checked against the document.
+mlir::LogicalResult
+validateGFIRDebugAgainstPackage(llvm::StringRef text, mlir::ModuleOp package,
+                                ac::detail::EmitError emitError);
 
 } // namespace acir::compiler
 

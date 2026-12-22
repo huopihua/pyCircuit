@@ -13,6 +13,33 @@ from ._publication import _PublicationError
 from ._publication_fs import _PublicationFileSystem
 
 
+def _validate_debug_sources(raw: bytes, receipt: Mapping[str, object]) -> None:
+    """Require the debug payload to describe exactly the published sources."""
+
+    try:
+        document = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeError, ValueError) as error:
+        raise _PublicationError(
+            "generated debug document is not strict JSON"
+        ) from error
+    if type(document) is not dict or document.get("stage") != "hwir":
+        raise _PublicationError("generated debug document is not a final HWIR payload")
+    expected = sorted(
+        (
+            {
+                "package": group["source"]["package"],
+                "path": group["source"]["path"],
+            }
+            for group in receipt["source_groups"]
+        ),
+        key=lambda row: (row["package"].encode("utf-8"), row["path"].encode("utf-8")),
+    )
+    if document.get("sources") != expected:
+        raise _PublicationError(
+            "generated debug sources do not match the receipt source groups"
+        )
+
+
 def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
     snapshot = _read_generated_bundle(path, owner, _PublicationFileSystem())
     receipt = json.loads(snapshot.receipt)
@@ -27,6 +54,7 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
             )
         (debug_file,) = debug_files
         verify_debug_info(path / debug_file, "hwir")
+        _validate_debug_sources(contents[debug_file], receipt)
     found_maps = set()
     for group in receipt["source_groups"]:
         maps = [name for name in group["files"] if roles[name] == "source-map"]

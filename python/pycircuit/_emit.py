@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Mapping
@@ -220,8 +221,13 @@ def _target_files(payload: dict, target: str):
     for row in payload["source_maps"]:
         add(row["path"], row["text"], "source-map")
         group(row["source"]).append(row["path"])
+    debug_descriptor = None
     if "debug_info" in payload:
         add("debug.json", payload["debug_info"], "debug")
+        debug_descriptor = {
+            "path": "debug.json",
+            "sha256": hashlib.sha256(payload["debug_info"].encode("utf-8")).hexdigest(),
+        }
     add(
         "CMakeLists.txt",
         _cmake(
@@ -248,6 +254,8 @@ def _target_files(payload: dict, target: str):
         "system_samples": sample_rows,
         "needs_four_state": needs_four_state,
     }
+    if debug_descriptor is not None:
+        receipt["debug"] = debug_descriptor
     if "system_sample_inputs" in payload:
         receipt["system_sample_inputs"] = payload["system_sample_inputs"]
     if target == "verilog":
@@ -256,6 +264,32 @@ def _target_files(payload: dict, target: str):
     if "execution_model" in payload:
         receipt["execution_model"] = payload["execution_model"]
     return files, receipt
+
+
+def _decode_native_payload(raw: bytes, target: str):
+    """Decode and structurally consume one successful native emit response."""
+    try:
+        payload = json.loads(raw)
+        if type(payload) is not dict:
+            raise TypeError("native emit payload is not an object")
+        files, receipt = _target_files(payload, target)
+        owner = _publication_owner_generated(
+            **payload["entry_source"],
+            definition=payload["entry"]["definition"],
+            target=target,
+        )
+    except _DriverError:
+        raise
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        TypeError,
+        UnicodeError,
+        ValueError,
+    ) as error:
+        raise _DriverError("native emit returned an invalid JSON payload") from error
+    return files, receipt, owner
 
 
 def emit_command(
@@ -330,13 +364,7 @@ def emit_command(
                     emitted, fold=True, public_source_locations=True
                 )
                 raise _DriverError(f"native emit rejected final design: {detail}")
-            payload = json.loads(emitted.stdout)
-            files, receipt = _target_files(payload, target)
-            owner = _publication_owner_generated(
-                **payload["entry_source"],
-                definition=payload["entry"]["definition"],
-                target=target,
-            )
+            files, receipt, owner = _decode_native_payload(emitted.stdout, target)
 
             def build(stage: Path, files=files, receipt=receipt):
                 for relative, (text, _role) in files.items():

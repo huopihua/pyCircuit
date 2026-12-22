@@ -6,6 +6,7 @@ completeness. Production emission must bind inventory to the native result.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -154,6 +155,7 @@ def _generated_receipt(
         "system_sample_inputs",
         "needs_four_state",
         "execution_model",
+        "debug",
     } not in (
         fields,
         fields | {"root_rtl_name"},
@@ -285,6 +287,22 @@ def _generated_receipt(
         raise _PublicationError(
             "generated bundle may contain only one debug file named debug.json"
         )
+    descriptor = value.get("debug")
+    debug_digest: str | None = None
+    if descriptor is not None:
+        if (
+            type(descriptor) is not dict
+            or set(descriptor) != {"path", "sha256"}
+            or descriptor["path"] != "debug.json"
+            or type(descriptor["sha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", descriptor["sha256"]) is None
+        ):
+            raise _PublicationError("generated debug descriptor is invalid")
+        debug_digest = descriptor["sha256"]
+    if bool(descriptor) != bool(debug_files):
+        raise _PublicationError(
+            "generated debug descriptor does not match its registered file"
+        )
 
     # Reserve the receipt path too: no emitted file or directory may alias it.
     reserved_receipt = ("generated.json",)
@@ -329,7 +347,7 @@ def _generated_receipt(
                 )
             local_files.add(path)
             grouped_files.add(path)
-    return files
+    return files, debug_digest
 
 
 def _read_regular_bytes(path: Path, filesystem: _PublicationFileSystem) -> bytes:
@@ -359,7 +377,7 @@ def _read_generated_bundle(
         raise _PublicationError(f"generated bundle tree is unsafe: {root}") from error
 
     receipt = _read_regular_bytes(root / "generated.json", filesystem)
-    files = _generated_receipt(receipt, expected_owner)
+    files, debug_digest = _generated_receipt(receipt, expected_owner)
 
     expected_files = {"generated.json", *(path for path, _role in files)}
     expected_directories: set[str] = set()
@@ -392,6 +410,10 @@ def _read_generated_bundle(
         (relative, _read_regular_bytes(root / relative, filesystem))
         for relative, _role in files
     )
+    if debug_digest is not None:
+        debug_bytes = dict(snapshot_files)["debug.json"]
+        if hashlib.sha256(debug_bytes).hexdigest() != debug_digest:
+            raise _PublicationError("generated debug digest does not match its file")
     return _GeneratedBundleSnapshot(receipt=receipt, files=snapshot_files)
 
 

@@ -89,6 +89,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
             from_gfir=args.from_gfir,
             verify_only=args.verify_only,
             emit_debug_info=args.emit_debug_info,
+            carry_debug_identities=args.carry_debug_identities,
         )
     except (
         _DriverError,
@@ -300,6 +301,14 @@ def main(argv: list[str] | None = None) -> int:
     link_program.add_argument("--from-gfir", help="Reload a GFIR directory")
     link_program.add_argument("--verify-only", action="store_true")
     link_program.add_argument("--emit-debug-info", action="store_true")
+    link_program.add_argument(
+        "--carry-debug-identities",
+        action="store_true",
+        help=(
+            "Carry private ACIR identities into a refined final design so a later "
+            "emit can publish operation-level debug provenance"
+        ),
+    )
     link_program.set_defaults(fn=_cmd_link)
 
     emit = sub.add_parser("emit", help="Emit C++ or Verilog from a saved final design.")
@@ -408,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.target is not None
                 or args.replace
                 or args.emit_debug_info
+                or args.carry_debug_identities
             ):
                 link_program.error(
                     "--verify-only requires --from-gfir and forbids output and transformation options"
@@ -420,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.emit_debug_info and args.target != "gfir":
             link_program.error("--emit-debug-info requires --target gfir")
+        if args.carry_debug_identities and not args.from_gfir:
+            link_program.error("--carry-debug-identities requires --from-gfir")
     try:
         return args.fn(args)
     except KeyboardInterrupt:

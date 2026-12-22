@@ -535,29 +535,35 @@ LogicalResult detail::verifySourceEffectSpan(
     return success();
   }
   StringRef kind;
-  if (auto observation = dyn_cast<SourceObserveOp>(site)) {
-    auto id = observation->getAttrOfType<DictionaryAttr>("ac.observation_id");
-    if (id && id.get("flattened_owner"))
-      kind = "ac.observe";
+  // Observing the authored span must not depend on whether the observation was
+  // flattened: both carriers report the same Python expression, so both may
+  // reference the authored `ac.observe` row. Flattening only decides where the
+  // observation is registered, not whether its source is known.
+  if (isa<SourceObserveOp>(site)) {
+    kind = "ac.observe";
   } else if (auto assertion = dyn_cast<SourceExpectOp>(site);
              assertion && assertion.getKind() == "assert") {
     kind = "ac.expect";
   }
   auto index = dyn_cast<DenseI32ArrayAttr>(reference);
-  if (kind.empty() || !invocation.empty() || !index ||
-      failed(payEffectMetadata(reference, site, debit)))
-    return error() << "authored source reference requires a flattened effect";
+  if (kind.empty())
+    return error()
+           << "authored source reference requires an observe or expect carrier";
+  if (!index)
+    return error() << "authored source reference must be a dense i32 index";
+  if (failed(payEffectMetadata(reference, site, debit)))
+    return failure();
   auto package = analysis.getPackage();
   auto records = package->getAttrOfType<ArrayAttr>(sourceSitesAttr);
   auto authored = lookupAuthoredSiteLocation(records, index, kind);
   if (!authored || authoredSiteSpan(authored) != location)
-    return error() << "flattened effect span must equal its authored source reference";
+    return error() << "effect span must equal its authored source reference";
   auto lexicalOwner = cast<DictionaryAttr>(cast<ArrayAttr>(records[index[0]])[0]);
   auto owners = package->getAttrOfType<ArrayAttr>("ac.source_units");
   if (!owners || (debit && failed(debit(owners.size(), site))) ||
       !llvm::is_contained(owners, lexicalOwner) ||
       failed(verifySourceOwner(lexicalOwner, error)))
-    return error() << "flattened effect requires an admitted lexical SourceOwner";
+    return error() << "effect requires an admitted lexical SourceOwner";
   return success();
 }
 

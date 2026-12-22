@@ -1,4 +1,5 @@
 #include "LowerStructuredClocked.h"
+#include "LowerStructuredDebug.h"
 #include "LowerStructuredInputs.h"
 #include "SampledResetMasks.h"
 
@@ -16,6 +17,19 @@ using namespace mlir;
 
 namespace acir::detail {
 namespace {
+
+// A control site names a one-bit control predicate: that is the shape the
+// fault reporter walks and the only shape the lowering treats as control. Data
+// carriers must never inherit it, regardless of when they are created.
+bool isControlCarrier(Operation *operation) {
+  if (!isa<ac::BitsCompareOp, ac::BitsUnaryOp, ac::BitsBinaryOp,
+           ac::BitsSelectOp>(operation) ||
+      operation->getNumResults() != 1)
+    return false;
+  auto bits = dyn_cast<ac::BitsType>(operation->getResult(0).getType());
+  auto width = bits ? bits.getLiteralWidth() : ac::MathIntAttr();
+  return width && width.getCanonicalValue() == "1";
+}
 
 class ClockedMaterializer {
 public:
@@ -37,6 +51,7 @@ private:
     Value rawPath;
     Value data = {};
     unsigned pathResult = 0;
+    Attribute debugOrigins;
   };
 
   struct FifoCapture {
@@ -53,6 +68,7 @@ private:
     Value reachedPrefix = {};
     unsigned pathResult = 0;
     bool covered = false;
+    Attribute debugOrigins;
   };
 
   struct EffectSnapshot {
@@ -60,6 +76,7 @@ private:
     Value path;
     DictionaryAttr pathIdentity;
     ArrayAttr invocation;
+    Attribute debugOrigins;
   };
 
   struct StateWriteDomain {
@@ -77,12 +94,14 @@ private:
   struct StateContribution {
     Value data, enable;
     SmallVector<StateWriteDomain> domains;
+    Attribute debugOrigins;
   };
 
   struct SampledContext {
     DictionaryAttr registration;
     ArrayRef<gfir::StructuredCheckSite> plannedChecks;
     SmallVector<Attribute> invocation, controls, checks;
+    SmallVector<Attribute> checkDebugOrigins;
     SmallVector<Operation *, 2> localCalls;
     SmallVector<std::pair<Operation *, uint64_t>, 2> iterations;
     SmallVector<Value> predicates, reaches, acceptances;
@@ -97,6 +116,7 @@ private:
     SmallVector<Value> rawAncestors;
     SmallVector<Value> rootGuards;
     SmallVector<StateWrite> stateWrites;
+    llvm::DenseMap<unsigned, Attribute> stateDebugOrigins;
     Block *sharedWriterBody = nullptr;
     Value prefix, path;
     DictionaryAttr pathIdentity;
@@ -191,7 +211,8 @@ private:
   FailureOr<Value> admitRawFifoPin(gfir::CallOp call, unsigned input,
                                   Value control, unsigned fifo);
   FailureOr<Value> rawFifoOutputReady(unsigned fifo);
-  FailureOr<Value> projectField(Value value, ArrayRef<StringAttr> path);
+  FailureOr<Value> projectField(Value value, ArrayRef<StringAttr> path,
+                                Attribute debugOrigins = {});
 
   const gfir::StructuredDefinition &definition;
   const gfir::StructuredProgram &program;
@@ -205,6 +226,7 @@ private:
   Type bit;
   Value clock, reset, one, none;
   SmallVector<Value> incomingData, incomingEnable, incomingQ;
+  SmallVector<Attribute> incomingDebugOrigins;
   FailureOr<DictionaryAttr> routeStateID(const gfir::StructuredStateRoute &route);
   std::optional<unsigned> incomingLocal(unsigned state) const;
   struct ChildRoute {
@@ -229,17 +251,29 @@ private:
   llvm::DenseMap<unsigned, Value> admittedRawFifoReady;
   bool sampledQueues = false;
   SmallVector<Value> sampledEnables;
+  SmallVector<Attribute> stateWriteDebugOrigins;
   SmallVector<unsigned> stateWriterCounts;
   SmallVector<SmallVector<StateContribution, 0>> stateContributions;
   SmallVector<Attribute> transactionWriters;
   SmallVector<Operation *> sampledRules;
+  SmallVector<SmallVector<Attribute, 1>> observationDebugOrigins;
   struct MemoryIssue {
     gfir::StructuredMemoryUse use;
     Value path;
     SmallVector<Value> arguments;
+    Attribute debugOrigins;
   };
   SmallVector<SmallVector<MemoryIssue, 0>> memoryIssues;
+  SmallVector<Attribute> fifoPopDebugOrigins, fifoPushDebugOrigins;
   SampledContext *sampled = nullptr;
+  // Authored control site active in the statement scope being lowered.
+  // Every control-chain carrier created while it is set inherits it, so
+  // physical fault records do not fall back to artifact coordinates.
+  mlir::Attribute activeControlSite;
+  // Private ACIR identities of the GFIR statement being lowered. They follow
+  // the operations that statement materializes, which is what gives HWIR debug
+  // its operation-level link back to ACIR.
+  mlir::Attribute activeDebugOrigins;
   SmallVector<std::pair<Operation *, Operation *>> graphOperations;
 };
 
@@ -250,7 +284,13 @@ Operation *ClockedMaterializer::make(StringRef name, ValueRange operands,
   state.addOperands(operands);
   state.addTypes(types);
   state.addAttributes(attributes);
-  return builder.create(state);
+  Operation *created = builder.create(state);
+  if (activeControlSite && !created->hasAttr("ac.control_site") &&
+      isControlCarrier(created))
+    created->setAttr("ac.control_site", activeControlSite);
+  if (activeDebugOrigins && !created->hasAttr("ac.debug_origins"))
+    created->setAttr("ac.debug_origins", activeDebugOrigins);
+  return created;
 }
 
 DictionaryAttr ClockedMaterializer::occurrence(StringRef kind, unsigned ordinal) {
@@ -500,6 +540,8 @@ FailureOr<Value> ClockedMaterializer::composeState(
     operation.addAttribute("shape", table.getShape());
     operation.addAttribute("operandSegmentSizes",
                            builder.getDenseI32ArrayAttr({static_cast<int32_t>(inputs.size()), 0}));
+    if (activeDebugOrigins)
+      operation.addAttribute("ac.debug_origins", activeDebugOrigins);
     operation.addRegion();
     auto *map = builder.create(operation);
     auto *body = new Block;
@@ -572,6 +614,7 @@ FailureOr<unsigned> ClockedMaterializer::addControl(StringRef kind, Operation *s
       builder.getNamedAttr("id", check.id),
       builder.getNamedAttr("kind", builder.getStringAttr("guard_known")),
       builder.getNamedAttr("location", check.location)}));
+  sampled->checkDebugOrigins.push_back(activeDebugOrigins);
   Value accepted = known(raw, true);
   if (kind == "branch_select")
     accepted = binary("or", known(raw, false), accepted);
@@ -584,6 +627,10 @@ FailureOr<unsigned> ClockedMaterializer::addControl(StringRef kind, Operation *s
   sampled->predicates.push_back(raw);
   sampled->reaches.push_back(reached);
   sampled->acceptances.push_back(accepted);
+  if (auto reference = site->getAttrOfType<DenseI32ArrayAttr>("ac.control_site"))
+    if (Operation *carrier = accepted.getDefiningOp();
+        carrier && isControlCarrier(carrier))
+      carrier->setAttr("ac.control_site", reference);
   sampled->prefix = binary("and", sampled->prefix, accepted);
   return ordinal;
 }
@@ -658,10 +705,12 @@ LogicalResult ClockedMaterializer::lowerFifo(
   sampled->queueDemands.try_emplace(*control, predicate);
   if (push)
     sampled->queueProposals.push_back({use.fifo, *control, rawPath,
-                                      mapping.lookup(call.getInputs().front())});
+                                      mapping.lookup(call.getInputs().front()),
+                                      0, activeDebugOrigins});
   else {
     if (use.access == gfir::StructuredFifoAccess::Out)
-      sampled->queueProposals.push_back({use.fifo, *control, rawPath});
+      sampled->queueProposals.push_back(
+          {use.fifo, *control, rawPath, {}, 0, activeDebugOrigins});
     mapping.map(call.getOutputs().front(), capture.data);
   }
   return success();
@@ -733,7 +782,8 @@ LogicalResult ClockedMaterializer::lowerMemory(
     return success();
   }
 
-  MemoryProposal proposal{call, use, rawPath, {}};
+  MemoryProposal proposal{call, use, rawPath, {}, {}, 0, false,
+                          activeDebugOrigins};
   for (auto [ordinal, input] : llvm::enumerate(call.getInputs())) {
     Value payload = mapping.lookup(input);
     unsigned control = sampled->controls.size();
@@ -852,6 +902,8 @@ LogicalResult ClockedMaterializer::makeModule() {
   OperationState state(source.getLoc(), ac::ModuleOp::getOperationName());
   for (StringRef name : {"sym_name", "source_owner"})
     state.addAttribute(name, source->getAttr(name));
+  if (Attribute origins = source->getAttr("ac.debug_origins"))
+    state.addAttribute("ac.debug_origins", origins);
   StructuredInputLayout inputLayout(definition, builder);
   auto inputs = std::move(inputLayout.types);
   auto names = std::move(inputLayout.names);
@@ -978,6 +1030,7 @@ LogicalResult ClockedMaterializer::makeModule() {
   incomingQ.resize(definition.incomingStates.size());
   incomingData.resize(definition.incomingStates.size());
   incomingEnable.resize(definition.incomingStates.size());
+  incomingDebugOrigins.resize(definition.incomingStates.size());
   unsigned nextIncoming = sourceInputs;
   for (unsigned index = 0; index < definition.incomingStates.size(); ++index)
     if (definition.incomingStates[index].writable) {
@@ -1009,6 +1062,8 @@ LogicalResult ClockedMaterializer::allocate() {
         builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), name)),
         builder.getNamedAttr("parameters", builder.getArrayAttr({literal(fifo.depth), literal(fifo.latency)})),
         builder.getNamedAttr("type_arguments", builder.getArrayAttr({TypeAttr::get(fifo.element)}))});
+    if (Attribute origins = declaration->getAttr("ac.debug_origins"))
+      instance->setAttr("ac.debug_origins", origins);
     fifos.push_back(instance);
   }
   for (auto [index, memory] : llvm::enumerate(plan.memories)) {
@@ -1017,13 +1072,16 @@ LogicalResult ClockedMaterializer::allocate() {
     if (!memory.asynchronous())
       results.append(memory.readPorts(), bit);
     auto name = ("pycircuit.__builtins__." + memory.kind).str();
-    memories.push_back(make(ac::InstanceOp::getOperationName(), {}, results, {
+    auto *lowered = make(ac::InstanceOp::getOperationName(), {}, results, {
         builder.getNamedAttr("instance_name", instance.getSymNameAttr()),
         builder.getNamedAttr("occurrence", occurrence("memory", index)),
         builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), name)),
         builder.getNamedAttr("parameters", builder.getArrayAttr({
             literal(memory.addressWidth), literal(memory.depth)})),
-        builder.getNamedAttr("type_arguments", builder.getArrayAttr({TypeAttr::get(memory.element)}))}));
+        builder.getNamedAttr("type_arguments", builder.getArrayAttr({TypeAttr::get(memory.element)}))});
+    if (Attribute origins = instance->getAttr("ac.debug_origins"))
+      lowered->setAttr("ac.debug_origins", origins);
+    memories.push_back(lowered);
   }
   memoryIssues.resize(plan.memories.size());
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
@@ -1045,15 +1103,21 @@ LogicalResult ClockedMaterializer::allocate() {
           builder.getNamedAttr("reset_kind", builder.getStringAttr(resetKind())),
           builder.getNamedAttr("reset_polarity", builder.getStringAttr("high")),
           builder.getNamedAttr("init_kind", builder.getStringAttr("explicit"))});
-    states.push_back(make(table ? ac::CollectionOp::getOperationName()
-                                 : ac::InstanceOp::getOperationName(), {}, {type}, attrs));
+    auto *lowered = make(table ? ac::CollectionOp::getOperationName()
+                               : ac::InstanceOp::getOperationName(), {}, {type}, attrs);
+    if (Attribute origins = var->getAttr("ac.debug_origins"))
+      lowered->setAttr("ac.debug_origins", origins);
+    states.push_back(lowered);
     candidates.push_back(states.back()->getResult(0));
     intents.push_back(none);
   }
   fifoData.resize(fifos.size());
   fifoPopPaths.resize(fifos.size());
   fifoPushPaths.resize(fifos.size());
+  fifoPopDebugOrigins.resize(fifos.size());
+  fifoPushDebugOrigins.resize(fifos.size());
   sampledEnables.resize(states.size());
+  stateWriteDebugOrigins.resize(states.size());
   return success();
 }
 
@@ -1072,12 +1136,21 @@ LogicalResult ClockedMaterializer::cloneGraph() {
     }
     if (auto call = dyn_cast<gfir::CallOp>(op); call && call.getInterfaceAttr()) {
       if (auto memory = plan.memoryCalls.find(call); memory != plan.memoryCalls.end()) {
+        if (Attribute origins = detail::mergeDebugOrigins(
+                builder.getContext(),
+                memories[memory->second]->getAttr("ac.debug_origins"),
+                call->getAttr("ac.debug_origins")))
+          memories[memory->second]->setAttr("ac.debug_origins", origins);
         for (auto [index, output] : llvm::enumerate(call.getOutputs()))
           graph.map(output, memories[memory->second]->getResult(index));
         continue;
       }
       auto use = plan.fifoCalls.lookup(call);
       auto *fifo = fifos[use.fifo];
+      if (Attribute origins = detail::mergeDebugOrigins(
+              builder.getContext(), fifo->getAttr("ac.debug_origins"),
+              call->getAttr("ac.debug_origins")))
+        fifo->setAttr("ac.debug_origins", origins);
       unsigned result = use.access == gfir::StructuredFifoAccess::RawOut ? 1 : 0;
       for (Value value : call.getOutputs())
         graph.map(value, fifo->getResult(result++));
@@ -1100,6 +1173,9 @@ LogicalResult ClockedMaterializer::cloneGraph() {
       state.addAttribute("parameters", builder.getArrayAttr({}));
       state.addAttribute("type_arguments", builder.getArrayAttr({}));
       state.addAttribute("occurrence", occurrence("child", graphOperations.size()));
+      detail::addDebugOrigins(state, builder.getContext(),
+                              instance->getAttr("ac.debug_origins"),
+                              call->getAttr("ac.debug_origins"));
       planned = plannedCalls.lookup(&op);
       if (planned && program.namedClockDomains)
         state.addAttribute("ac.domain_bindings", builder.getDictionaryAttr({
@@ -1143,6 +1219,12 @@ LogicalResult ClockedMaterializer::cloneGraph() {
     for (unsigned index = 0; index < op.getNumRegions(); ++index)
       state.addRegion();
     auto *copy = builder.create(state);
+    Attribute enclosingGraphDebugOrigins = activeDebugOrigins;
+    activeDebugOrigins = detail::mergeDebugOrigins(
+        builder.getContext(), activeDebugOrigins,
+        copy->getAttr("ac.debug_origins"));
+    auto restoreGraphDebugOrigins = llvm::scope_exit(
+        [&] { activeDebugOrigins = enclosingGraphDebugOrigins; });
     if (pureChild) {
       unsigned result = op.getNumResults();
       for (const auto &output : pureChild->outputAvailability)
@@ -1217,6 +1299,9 @@ LogicalResult ClockedMaterializer::cloneGraph() {
         for (auto [index, incoming] : llvm::enumerate(definition.incomingStates))
           if (incoming.route == route) {
             incomingQ[index] = q;
+            incomingDebugOrigins[index] = detail::mergeDebugOrigins(
+                builder.getContext(), incomingDebugOrigins[index],
+                copy->getAttr("ac.debug_origins"));
             if (incoming.writable) {
               input.enable = incomingEnable[index];
               if (!wholeOwnerMask)
@@ -1264,7 +1349,8 @@ LogicalResult ClockedMaterializer::bindGraph() {
       if (flattened) {
         for (const auto &input : logicalChild->inputAvailability) {
           if (input.port != port) continue;
-          auto field = projectField(value, input.path);
+          auto field = projectField(value, input.path,
+                                    copy->getAttr("ac.debug_origins"));
           if (failed(field)) return failure();
           operands.push_back(*field);
         }
@@ -1334,6 +1420,8 @@ FailureOr<SmallVector<Value, 2>> ClockedMaterializer::indexedWrite(
     state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
   }
   state.addRegion();
+  if (activeDebugOrigins)
+    state.addAttribute("ac.debug_origins", activeDebugOrigins);
   auto *mapped = builder.create(state);
   auto *body = new Block;
   mapped->getRegion(0).push_back(body);
@@ -1384,6 +1472,14 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
   const auto &child = invocation.path.empty()
       ? plan : *program.definitions[invocation.definition].clocked;
   auto method = child.methods[methodIndex];
+  Attribute enclosingDebugOrigins = activeDebugOrigins;
+  activeDebugOrigins = detail::mergeDebugOrigins(
+      builder.getContext(), activeDebugOrigins,
+      detail::mergeDebugOrigins(builder.getContext(),
+                                call->getAttr("ac.debug_origins"),
+                                method->getAttr("ac.debug_origins")));
+  auto restoreMethodDebugOrigins =
+      llvm::scope_exit([&] { activeDebugOrigins = enclosingDebugOrigins; });
   if (sampled) {
     unsigned check = sampled->controls.size();
     if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
@@ -1485,11 +1581,20 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
                          SmallVector<Value> &localIntents, IRMapping &nested,
                          std::optional<uint64_t> ordinal = {})
       -> FailureOr<SmallVector<Value>> {
+    mlir::Attribute enclosingControlSite = activeControlSite;
+    llvm::scope_exit restoreControlSite(
+        [&] { activeControlSite = enclosingControlSite; });
     auto recurse = [&](Block &arm, SmallVector<Value> &state,
                        SmallVector<Value> &intents, IRMapping &mapping) {
       return self(self, arm, state, intents, mapping);
     };
     for (Operation &op : body) {
+      mlir::Attribute enclosingDebugOrigins = activeDebugOrigins;
+      llvm::scope_exit restoreDebugOrigins(
+          [&] { activeDebugOrigins = enclosingDebugOrigins; });
+      activeDebugOrigins = detail::mergeDebugOrigins(
+          builder.getContext(), activeDebugOrigins,
+          op.getAttr("ac.debug_origins"));
       if (isa<gfir::YieldOp, gfir::StepOp>(op)) {
         SmallVector<Value> results;
         ValueRange returned = isa<gfir::StepOp>(op)
@@ -1518,6 +1623,12 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
         auto place = statePlace(write);
         if (!place)
           return write.emitOpError("missing verified child state slot");
+        if (sampled)
+          sampled->stateDebugOrigins[place->slot] =
+              detail::mergeDebugOrigins(
+                  builder.getContext(),
+                  sampled->stateDebugOrigins.lookup(place->slot),
+                  activeDebugOrigins);
         if (auto path = child.writePaths.find(write); path != child.writePaths.end())
           place->projection = &path->second;
         if (write.getIndex())
@@ -1542,11 +1653,19 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
         if (failed(snapshotEffect(effect, nested)))
           return failure();
       } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+        if (auto reference = guard->getAttr("ac.control_site"))
+          activeControlSite = reference;
         if (failed(addControl("ordered_guard", guard, nested.lookup(guard.getPredicate()))))
           return failure();
       } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
-        if (failed(lowerBranch(branch, child, writes, local, localIntents, nested,
-                               recurse, /*bound=*/true)))
+        mlir::Attribute enclosingControlSite = activeControlSite;
+        if (auto reference = branch->getAttr("ac.control_site"))
+          activeControlSite = reference;
+        LogicalResult lowered =
+            lowerBranch(branch, child, writes, local, localIntents, nested,
+                        recurse, /*bound=*/true);
+        activeControlSite = enclosingControlSite;
+        if (failed(lowered))
           return failure();
       } else if (auto invoke = dyn_cast<gfir::CallOp>(op)) {
         SmallVector<std::pair<unsigned, MethodPlace>> nextBindings;
@@ -1566,7 +1685,11 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
         for (auto [result, value] : llvm::zip(invoke.getOutputs(), *results))
           nested.map(result, value);
       } else {
-        builder.clone(op, nested);
+        Operation *clone = builder.clone(op, nested);
+        if (Attribute origins = detail::mergeDebugOrigins(
+                builder.getContext(), clone->getAttr("ac.debug_origins"),
+                activeDebugOrigins))
+          clone->setAttr("ac.debug_origins", origins);
       }
     }
     return method.emitOpError("verified child Method has no yield");
@@ -1657,6 +1780,15 @@ FailureOr<Value> ClockedMaterializer::availability(
       }
       const auto &select = definition.availabilitySelects[source.index];
       const auto &endpoint = definition.wires[select.selector].endpoint;
+      Operation *selectOperation =
+          definition.wires[select.wire].endpoint.value.getDefiningOp();
+      Attribute enclosingSelectDebugOrigins = activeDebugOrigins;
+      if (selectOperation)
+        activeDebugOrigins = detail::mergeDebugOrigins(
+            builder.getContext(), activeDebugOrigins,
+            selectOperation->getAttr("ac.debug_origins"));
+      auto restoreSelectDebugOrigins = llvm::scope_exit(
+          [&] { activeDebugOrigins = enclosingSelectDebugOrigins; });
       auto condition = projectField(graph.lookup(endpoint.value), endpoint.path);
       auto yes = availability(select.yes), no = availability(select.no);
       if (failed(condition) || failed(yes) || failed(no))
@@ -1668,13 +1800,31 @@ FailureOr<Value> ClockedMaterializer::availability(
     }
     if (!value)
       return this->source.emitOpError("missing verified availability source");
-    result = result ? binary("and", result, value) : value;
+    if (result) {
+      Attribute enclosingAvailabilityDebugOrigins = activeDebugOrigins;
+      for (Value input : {result, value})
+        if (Operation *producer = input.getDefiningOp())
+          activeDebugOrigins = detail::mergeDebugOrigins(
+              builder.getContext(), activeDebugOrigins,
+              producer->getAttr("ac.debug_origins"));
+      auto restoreAvailabilityDebugOrigins = llvm::scope_exit(
+          [&] { activeDebugOrigins = enclosingAvailabilityDebugOrigins; });
+      result = binary("and", result, value);
+    } else {
+      result = value;
+    }
   }
   return result ? result : one;
 }
 
 FailureOr<Value> ClockedMaterializer::admitRawFifoPin(
     gfir::CallOp call, unsigned input, Value control, unsigned fifo) {
+  Attribute enclosingDebugOrigins = activeDebugOrigins;
+  activeDebugOrigins = detail::mergeDebugOrigins(
+      builder.getContext(), activeDebugOrigins,
+      call->getAttr("ac.debug_origins"));
+  auto restoreDebugOrigins = llvm::scope_exit(
+      [&] { activeDebugOrigins = enclosingDebugOrigins; });
   if (definition.wireAvailability.empty())
     return control;
   Value authored = call.getInputs()[input];
@@ -1728,7 +1878,8 @@ FailureOr<Value> ClockedMaterializer::rawFifoOutputReady(unsigned fifo) {
   return ready;
 }
 
-FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringAttr> path) {
+FailureOr<Value> ClockedMaterializer::projectField(
+    Value value, ArrayRef<StringAttr> path, Attribute debugOrigins) {
   for (auto name : path) {
     auto declaration = hardware.lookupStruct(cast<ac::StructType>(value.getType()));
     auto field = llvm::find_if(declaration.getFields(), [&](Attribute raw) {
@@ -1737,8 +1888,11 @@ FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringA
     if (field == declaration.getFields().end())
       return source.emitOpError("missing verified output field layout");
     Type type = cast<DictionaryAttr>(*field).getAs<TypeAttr>("type").getValue();
-    value = make(ac::StructGetOp::getOperationName(), {value}, {type}, {
-        builder.getNamedAttr("field", name)})->getResult(0);
+    auto *projection = make(ac::StructGetOp::getOperationName(), {value}, {type}, {
+        builder.getNamedAttr("field", name)});
+    if (debugOrigins)
+      projection->setAttr("ac.debug_origins", debugOrigins);
+    value = projection->getResult(0);
   }
   return value;
 }
@@ -1873,6 +2027,12 @@ LogicalResult ClockedMaterializer::lowerLoop(
       sampled->rawAncestors.pop_back();
     if (failed(next))
       return failure();
+    Attribute enclosingStepDebugOrigins = activeDebugOrigins;
+    activeDebugOrigins = detail::mergeDebugOrigins(
+        builder.getContext(), activeDebugOrigins,
+        step->getAttr("ac.debug_origins"));
+    auto restoreStepDebugOrigins = llvm::scope_exit(
+        [&] { activeDebugOrigins = enclosingStepDebugOrigins; });
     if (step.getBreakIf()) {
       // Later unrolled bodies still have immutable SSA definitions, but
       // only reached iterations may update candidates, carried values
@@ -1910,7 +2070,16 @@ LogicalResult ClockedMaterializer::lowerLoop(
   for (auto [result, value] :
        llvm::zip(loop.getResults().drop_back(), carried))
     mapping.map(result, value);
-  mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
+  Value natural = continuation;
+  if (!step.getBreakIf() && activeDebugOrigins &&
+      !loop.getResults().back().use_empty())
+    natural = make(ac::BitsConstantOp::getOperationName(), {},
+                   {loop.getResults().back().getType()},
+                   {builder.getNamedAttr("value", literal(1))})
+                  ->getResult(0);
+  else if (!step.getBreakIf())
+    natural = one;
+  mapping.map(loop.getResults().back(), natural);
   return success();
 }
 
@@ -1922,6 +2091,7 @@ LogicalResult ClockedMaterializer::snapshotEffect(gfir::EffectOp effect,
   snapshot.path = sampled->path;
   snapshot.pathIdentity = sampled->pathIdentity;
   snapshot.invocation = builder.getArrayAttr(sampled->invocation);
+  snapshot.debugOrigins = activeDebugOrigins;
   for (Value value : effect.getValues())
     snapshot.values.push_back(mapping.lookup(value));
   return success();
@@ -1933,6 +2103,11 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                                SmallVector<Value> &localIntents,
                                IRMapping &mapping,
                                std::optional<uint64_t> ordinal) {
+  // A guard governs the remaining statements of its own body; nested bodies
+  // restore the enclosing control when they finish.
+  mlir::Attribute enclosingControlSite = activeControlSite;
+  llvm::scope_exit restoreControlSite(
+      [&] { activeControlSite = enclosingControlSite; });
   for (auto [argument, input] : llvm::zip(body.getArguments(), inputs))
     mapping.map(argument, input);
 
@@ -1942,6 +2117,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
   unsigned fieldTarget = 0;
   SmallVector<ArrayAttr> fields;
   SmallVector<Value> fieldValues;
+  Attribute fieldDebugOrigins;
   auto flushFields = [&]() -> LogicalResult {
     if (fields.empty())
       return success();
@@ -1955,18 +2131,29 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
     operands.append(guards);
     operands.append(fieldValues);
     auto count = static_cast<int32_t>(fields.size());
-    local[fieldTarget] = make(ac::ValueMergeOp::getOperationName(), operands,
-        {base.getType(), bit}, {
+    SmallVector<NamedAttribute> attributes{
         builder.getNamedAttr("paths", builder.getArrayAttr(
             SmallVector<Attribute>(fields.begin(), fields.end()))),
         builder.getNamedAttr("operandSegmentSizes",
-                             builder.getDenseI32ArrayAttr({1, count, count}))})->getResult(0);
+                             builder.getDenseI32ArrayAttr({1, count, count}))};
+    if (fieldDebugOrigins)
+      attributes.push_back(
+          builder.getNamedAttr("ac.debug_origins", fieldDebugOrigins));
+    local[fieldTarget] = make(ac::ValueMergeOp::getOperationName(), operands,
+                              {base.getType(), bit}, attributes)->getResult(0);
     fields.clear();
     fieldValues.clear();
+    fieldDebugOrigins = {};
     return success();
   };
 
   for (Operation &op : body) {
+    mlir::Attribute enclosingDebugOrigins = activeDebugOrigins;
+    llvm::scope_exit restoreDebugOrigins(
+        [&] { activeDebugOrigins = enclosingDebugOrigins; });
+    activeDebugOrigins = detail::mergeDebugOrigins(
+        builder.getContext(), activeDebugOrigins,
+        op.getAttr("ac.debug_origins"));
     auto write = dyn_cast<gfir::WriteOp>(op);
     const auto path = plan.writePaths.find(&op);
     const bool groupedWrite = write && path != plan.writePaths.end() &&
@@ -2056,6 +2243,15 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       mapping.map(read.getValue(), local[plan.stateAccesses.lookup(read)]);
     } else if (write) {
       unsigned target = writeTarget;
+      if (sampled) {
+        sampled->stateDebugOrigins[target] = detail::mergeDebugOrigins(
+            builder.getContext(), sampled->stateDebugOrigins.lookup(target),
+            activeDebugOrigins);
+      } else {
+        stateWriteDebugOrigins[target] = detail::mergeDebugOrigins(
+            builder.getContext(), stateWriteDebugOrigins[target],
+            activeDebugOrigins);
+      }
       Value value = mapping.lookup(write.getValue());
       localIntents[target] = one;
       bool shared = sampled && target < stateWriterCounts.size() &&
@@ -2069,6 +2265,9 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         fieldTarget = target;
         fields.push_back(path->second.fields);
         fieldValues.push_back(value);
+        fieldDebugOrigins = detail::mergeDebugOrigins(
+            builder.getContext(), fieldDebugOrigins,
+            write->getAttr("ac.debug_origins"));
         continue;
       }
       if (write.getIndex()) {
@@ -2107,6 +2306,10 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       if (failed(snapshotEffect(effect, mapping)))
         return failure();
     } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+      // The guard's control chain is built by addControl below, so activate the
+      // authored site before it runs.
+      if (auto reference = guard->getAttr("ac.control_site"))
+        activeControlSite = reference;
       if (auto captured = plan.guardedCaptureUses.find(guard);
           captured != plan.guardedCaptureUses.end()) {
         unsigned control = sampled->controls.size();
@@ -2134,12 +2337,18 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       if (sampled->sharedWriterBody == &body)
         sampled->rootGuards.push_back(mapping.lookup(guard.getPredicate()));
     } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
+      mlir::Attribute enclosingControlSite = activeControlSite;
+      if (auto reference = branch->getAttr("ac.control_site"))
+        activeControlSite = reference;
       auto lowerArm = [&](Block &arm, SmallVector<Value> &state,
                           SmallVector<Value> &intents, IRMapping &scope) {
         return lowerBody(arm, {}, state, intents, scope);
       };
-      if (failed(lowerBranch(branch, plan, plan.branchWrites.find(branch)->second,
-                             local, localIntents, mapping, lowerArm)) ||
+      LogicalResult lowered =
+          lowerBranch(branch, plan, plan.branchWrites.find(branch)->second,
+                      local, localIntents, mapping, lowerArm);
+      activeControlSite = enclosingControlSite;
+      if (failed(lowered) ||
           failed(lowerCaptureSelections(branch, mapping.lookup(branch.getPredicate()))))
         return failure();
     } else if (auto call = dyn_cast<gfir::CallOp>(op)) {
@@ -2164,6 +2373,12 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
           arguments.push_back(mapping.lookup(input));
         IRMapping nested;
         auto method = plan.methods[plan.methodCalls.lookup(call)];
+        Attribute enclosingMethodDebugOrigins = activeDebugOrigins;
+        activeDebugOrigins = detail::mergeDebugOrigins(
+            builder.getContext(), activeDebugOrigins,
+            method->getAttr("ac.debug_origins"));
+        auto restoreMethodDebugOrigins = llvm::scope_exit(
+            [&] { activeDebugOrigins = enclosingMethodDebugOrigins; });
         if (sampled) {
           unsigned check = sampled->controls.size();
           if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
@@ -2192,15 +2407,27 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
             return failure();
           continue;
         }
-        if (use.access == gfir::StructuredFifoAccess::In)
+        if (use.access == gfir::StructuredFifoAccess::In) {
           fifoData[use.fifo] = mapping.lookup(call.getInputs().front());
-        else
+          fifoPushDebugOrigins[use.fifo] = detail::mergeDebugOrigins(
+              builder.getContext(), fifoPushDebugOrigins[use.fifo],
+              activeDebugOrigins);
+        } else {
+          if (use.access == gfir::StructuredFifoAccess::Out)
+            fifoPopDebugOrigins[use.fifo] = detail::mergeDebugOrigins(
+                builder.getContext(), fifoPopDebugOrigins[use.fifo],
+                activeDebugOrigins);
           results.push_back(fifos[use.fifo]->getResult(2));
+        }
       }
       for (auto [from, to] : llvm::zip(call.getOutputs(), results))
         mapping.map(from, to);
     } else {
-      builder.clone(op, mapping);
+      Operation *clone = builder.clone(op, mapping);
+      if (Attribute origins = detail::mergeDebugOrigins(
+              builder.getContext(), clone->getAttr("ac.debug_origins"),
+              activeDebugOrigins))
+        clone->setAttr("ac.debug_origins", origins);
       if (auto select = dyn_cast<ac::BitsSelectOp>(op);
           select && failed(lowerCaptureSelections(select, mapping.lookup(select.getCondition()))))
         return failure();
@@ -2211,6 +2438,12 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
 
 LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   auto rule = plan.rules[index].operation;
+  Attribute enclosingRuleDebugOrigins = activeDebugOrigins;
+  activeDebugOrigins = detail::mergeDebugOrigins(
+      builder.getContext(), activeDebugOrigins,
+      rule->getAttr("ac.debug_origins"));
+  auto restoreRuleDebugOrigins = llvm::scope_exit(
+      [&] { activeDebugOrigins = enclosingRuleDebugOrigins; });
   SmallVector<Value> captures;
   for (Value input : rule.getCaptures())
     captures.push_back(graph.lookup(input));
@@ -2412,6 +2645,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
                ? &found->second[ordinal] : nullptr;
   };
   SmallVector<Attribute> observations;
+  SmallVector<Attribute> loweredObservationOrigins;
   for (const auto &observation : plan.rules[index].observations) {
     auto effect = observation.operation;
     const auto *snapshot = effectSnapshot(effect);
@@ -2428,6 +2662,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("id", identity.getDictionary(builder.getContext())),
         builder.getNamedAttr("path", snapshot->pathIdentity),
         builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot->values.size()))}));
+    loweredObservationOrigins.push_back(snapshot->debugOrigins);
     yielded.push_back(snapshot->path ? binary("and", context.prefix, snapshot->path)
                                     : context.prefix);
     yielded.append(snapshot->values);
@@ -2488,6 +2723,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("id", check.id),
         builder.getNamedAttr("kind", builder.getStringAttr("assert")),
         builder.getNamedAttr("location", check.location)}));
+    context.checkDebugOrigins.push_back(snapshot->debugOrigins);
     bodyChecks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
         builder.getNamedAttr("invocation", snapshot->invocation),
@@ -2679,6 +2915,8 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     operation.addTypes(value.getType());
   operation.addAttribute("name", rule.getSymNameAttr());
   operation.addAttribute("occurrence", context.registration);
+  if (Attribute origins = rule->getAttr("ac.debug_origins"))
+    operation.addAttribute("ac.debug_origins", origins);
   operation.addAttribute("ac.required_checks", builder.getArrayAttr(context.checks));
   NamedAttrList admission({
       builder.getNamedAttr("clock_capture", builder.getI64IntegerAttr(clockCapture)),
@@ -2710,7 +2948,16 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   operation.addRegion(std::move(region));
   auto *lowered = builder.create(operation);
   sampledRules[index] = lowered;
+  observationDebugOrigins[index] = std::move(loweredObservationOrigins);
   for (const auto &proposal : context.queueProposals) {
+    Attribute &aggregate = proposal.data ? fifoPushDebugOrigins[proposal.fifo]
+                                         : fifoPopDebugOrigins[proposal.fifo];
+    aggregate = detail::mergeDebugOrigins(
+        builder.getContext(), aggregate, proposal.debugOrigins);
+    Attribute enclosingProposalDebugOrigins = activeDebugOrigins;
+    activeDebugOrigins = aggregate;
+    auto restoreProposalDebugOrigins = llvm::scope_exit(
+        [&] { activeDebugOrigins = enclosingProposalDebugOrigins; });
     Value selected = lowered->getResult(proposal.pathResult);
     if (!proposal.data) {
       // Extend the same path consumed by later Rules and by the physical FIFO.
@@ -2739,7 +2986,8 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (auto &proposal : context.memoryProposals) {
     if (proposal.covered)
       continue;
-    MemoryIssue issue{proposal.use, lowered->getResult(proposal.pathResult), {}};
+    MemoryIssue issue{proposal.use, lowered->getResult(proposal.pathResult), {},
+                      proposal.debugOrigins};
     for (unsigned argument = 0; argument < proposal.arguments.size(); ++argument)
       issue.arguments.push_back(lowered->getResult(proposal.pathResult + 1 + argument));
     memoryIssues[proposal.use.memory].push_back(std::move(issue));
@@ -2750,10 +2998,14 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     Value data = lowered->getResult(ordinaryResults + 2 * ordinal);
     Value enable = lowered->getResult(ordinaryResults + 2 * ordinal + 1);
     if (stateWriterCounts[state] > 1)
-      stateContributions[state].push_back({data, enable, {}});
+      stateContributions[state].push_back(
+          {data, enable, {}, context.stateDebugOrigins.lookup(state)});
     else {
       candidates[state] = data;
       sampledEnables[state] = enable;
+      stateWriteDebugOrigins[state] = detail::mergeDebugOrigins(
+          builder.getContext(), stateWriteDebugOrigins[state],
+          context.stateDebugOrigins.lookup(state));
     }
   }
   for (auto [ordinal, write] : llvm::enumerate(context.stateWrites)) {
@@ -2770,12 +3022,14 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (auto [ordinal, raw] : llvm::enumerate(
            ArrayRef<Attribute>(context.checks).take_front(context.controls.size()))) {
     auto check = cast<DictionaryAttr>(raw);
-    make(ac::SourceExpectOp::getOperationName(), {
+    auto *terminal = make(ac::SourceExpectOp::getOperationName(), {
         lowered->getResult(checkBase + 2 * ordinal),
         lowered->getResult(checkBase + 1 + 2 * ordinal), clock, reset}, {}, {
         builder.getNamedAttr("kind", builder.getStringAttr("guard_known")),
         builder.getNamedAttr("location", check.get("location")),
         builder.getNamedAttr("ac.check_id", check.get("id"))});
+    if (Attribute origins = context.checkDebugOrigins[ordinal])
+      terminal->setAttr("ac.debug_origins", origins);
   }
   for (auto [index, assertion] : llvm::enumerate(assertions)) {
     unsigned ordinal = context.controls.size() + index;
@@ -2786,14 +3040,17 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("ac.check_id", check.id)};
     if (auto message = assertion->getAttr("message"))
       attrs.push_back(builder.getNamedAttr("ac.message", message));
-    auto invocation = cast<DictionaryAttr>(bodyChecks[index]).getAs<ArrayAttr>("invocation");
-    if (invocation.empty() &&
-        check.location.getAs<StringAttr>("path") != source.getSourceOwner().getAs<StringAttr>("path"))
-      if (auto reference = assertion->getAttrOfType<DenseI32ArrayAttr>("source_site"))
-        attrs.push_back(builder.getNamedAttr("ac.source_site", reference));
-    make(ac::SourceExpectOp::getOperationName(), {
+    // The authored assertion site is the only v1 link from a HWIR check back to
+    // its Python statement. Invocation describes the call path and does not
+    // replace the lexical assertion identity.
+    if (auto reference =
+            assertion->getAttrOfType<DenseI32ArrayAttr>("source_site"))
+      attrs.push_back(builder.getNamedAttr("ac.source_site", reference));
+    auto *terminal = make(ac::SourceExpectOp::getOperationName(), {
         lowered->getResult(checkBase + 2 * ordinal),
         lowered->getResult(checkBase + 1 + 2 * ordinal)}, {}, attrs);
+    if (Attribute origins = context.checkDebugOrigins[ordinal])
+      terminal->setAttr("ac.debug_origins", origins);
   }
   transactionWriters.push_back(builder.getDictionaryAttr({
       builder.getNamedAttr("registration", context.registration),
@@ -2862,6 +3119,7 @@ LogicalResult ClockedMaterializer::lowerRules() {
       ++stateWriterCounts[state];
   grants.resize(plan.rules.size());
   sampledRules.resize(plan.rules.size());
+  observationDebugOrigins.resize(plan.rules.size());
   for (unsigned node : definition.order) {
     if (node < definition.wires.size() || node >= definition.firstClockedCallNode())
       continue;
@@ -2906,6 +3164,12 @@ LogicalResult ClockedMaterializer::lowerRules() {
         return rule.emitOpError("missing verified Rule capture in clocked refinement");
       inputs.push_back(input);
     }
+    Attribute enclosingRuleDebugOrigins = activeDebugOrigins;
+    activeDebugOrigins = detail::mergeDebugOrigins(
+        builder.getContext(), activeDebugOrigins,
+        rule->getAttr("ac.debug_origins"));
+    auto restoreRuleDebugOrigins = llvm::scope_exit(
+        [&] { activeDebugOrigins = enclosingRuleDebugOrigins; });
     auto results = lowerBody(rule.getBody().front(), inputs, local,
                              localIntents, mapping);
     if (failed(results))
@@ -2915,6 +3179,9 @@ LogicalResult ClockedMaterializer::lowerRules() {
     for (unsigned state : plan.rules[index].writes) {
       candidates[state] = local[state];
       intents[state] = localIntents[state];
+      stateWriteDebugOrigins[state] = detail::mergeDebugOrigins(
+          builder.getContext(), stateWriteDebugOrigins[state],
+          activeDebugOrigins);
     }
   }
   return success();
@@ -2932,7 +3199,12 @@ LogicalResult ClockedMaterializer::bindObservations() {
     auto admission = lowered->getAttrOfType<DictionaryAttr>("ac.sampled_admission");
     unsigned slot = admission.getAs<IntegerAttr>("fire_result").getInt() + 1;
     auto emitted = admission.getAs<ArrayAttr>("observations");
-    for (auto [observation, record] : llvm::zip_equal(rule.observations, emitted)) {
+    auto origins = ArrayRef<Attribute>(observationDebugOrigins[index]);
+    if (origins.size() != rule.observations.size())
+      return source.emitOpError(
+          "observation provenance disagrees with the materialized Rule");
+    for (auto [observation, record, debugOrigins] :
+         llvm::zip_equal(rule.observations, emitted, origins)) {
       auto effect = observation.operation;
       auto id = cast<DictionaryAttr>(record).getAs<DictionaryAttr>("id");
       SmallVector<Value> values;
@@ -2944,9 +3216,12 @@ LogicalResult ClockedMaterializer::bindObservations() {
           builder.getNamedAttr("spec", effect.getSpecAttr()),
           builder.getNamedAttr("ac.location", observation.location),
           builder.getNamedAttr("ac.observation_id", id)});
-      if (id.get("flattened_owner"))
-        if (auto reference = effect.getSourceSiteAttr())
-          terminal->setAttr("ac.source_site", reference);
+      // Invocation describes the dynamic call path; it does not replace the
+      // lexical authored-site identity of this Python observation.
+      if (auto reference = effect.getSourceSiteAttr())
+        terminal->setAttr("ac.source_site", reference);
+      if (debugOrigins)
+        terminal->setAttr("ac.debug_origins", debugOrigins);
       terminal->setLoc(effect.getLoc());
     }
   }
@@ -2978,16 +3253,24 @@ LogicalResult ClockedMaterializer::bindStorage() {
                     {payload.getType()})->getResult(0);
       };
       SmallVector<Value> pins;
+      SmallVector<Attribute> pinDebugOrigins;
       if (memory.asynchronous())
         pins.push_back(addressZero);
       else
         for (unsigned port = 0; port < memory.readPorts(); ++port)
           pins.append({pinZero, addressZero});
       pins.append({pinZero, addressZero, *dataIdle, maskZero});
+      pinDebugOrigins.resize(pins.size());
       // Keep each actual port's contributors in source order. The common
       // HWIR verifier proves that active requests or writes are exclusive.
       for (const auto &issue : memoryIssues[index]) {
         auto setPin = [&](unsigned pin, Value data) {
+          pinDebugOrigins[pin] = detail::mergeDebugOrigins(
+              builder.getContext(), pinDebugOrigins[pin], issue.debugOrigins);
+          Attribute enclosingIssueDebugOrigins = activeDebugOrigins;
+          activeDebugOrigins = pinDebugOrigins[pin];
+          auto restoreIssueDebugOrigins = llvm::scope_exit(
+              [&] { activeDebugOrigins = enclosingIssueDebugOrigins; });
           pins[pin] = select(issue.path, data, pins[pin]);
         };
         if (issue.use.access == gfir::StructuredMemoryAccess::Read) {
@@ -3045,11 +3328,25 @@ LogicalResult ClockedMaterializer::bindStorage() {
         return failure();
       inputData = *value;
     }
+    Attribute origins = detail::mergeDebugOrigins(
+        builder.getContext(), fifoPushDebugOrigins[index],
+        fifoPopDebugOrigins[index]);
+    origins = detail::mergeDebugOrigins(
+        builder.getContext(), fifos[index]->getAttr("ac.debug_origins"),
+        origins);
+    if (origins)
+      fifos[index]->setAttr("ac.debug_origins", origins);
     fifos[index]->setOperands({clock, reset, inputValid, inputData, outputReady});
   }
   bool plainImported = false, enabledImported = false;
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
+    Attribute enclosingStateDebugOrigins = activeDebugOrigins;
+    activeDebugOrigins = detail::mergeDebugOrigins(
+        builder.getContext(), activeDebugOrigins,
+        stateWriteDebugOrigins[index]);
+    auto restoreStateDebugOrigins = llvm::scope_exit(
+        [&] { activeDebugOrigins = enclosingStateDebugOrigins; });
     Value enable = none;
     Value data = candidates[index];
     if (stateWriterCounts[index] > 1) {
@@ -3059,9 +3356,17 @@ LogicalResult ClockedMaterializer::bindStorage() {
       data = states[index]->getResult(0);
       // Use the writer registration order expected by the independent
       // transaction wiring proof. Disjoint writes may update different fields.
+      Attribute aggregateDebugOrigins;
       for (auto [ordinal, contribution] : llvm::enumerate(contributions)) {
         if (contribution.domains.empty())
           return var.emitOpError("shared state contribution lacks its write domains");
+        aggregateDebugOrigins = detail::mergeDebugOrigins(
+            builder.getContext(), aggregateDebugOrigins,
+            contribution.debugOrigins);
+        Attribute enclosingContributionDebugOrigins = activeDebugOrigins;
+        activeDebugOrigins = aggregateDebugOrigins;
+        auto restoreContributionDebugOrigins = llvm::scope_exit(
+            [&] { activeDebugOrigins = enclosingContributionDebugOrigins; });
         auto composed = composeState(data, contribution.data, contribution.enable,
                                      contribution.domains);
         if (failed(composed))
@@ -3080,6 +3385,9 @@ LogicalResult ClockedMaterializer::bindStorage() {
         enable = binary("and", enable, intents[index]);
     }
     if (auto incoming = incomingLocal(index)) {
+      activeDebugOrigins = detail::mergeDebugOrigins(
+          builder.getContext(), activeDebugOrigins,
+          incomingDebugOrigins[*incoming]);
       enable = incomingEnable[*incoming];
       // Each incoming stage closes its proposal over the actual local old Q.
       // The whole owner has the same literal-one leaf mask used by
@@ -3101,8 +3409,11 @@ LogicalResult ClockedMaterializer::bindStorage() {
                        !sampledEnables[index] && !incomingLocal(index);
     bool &imported = plain ? plainImported : enabledImported;
     if (!imported) {
+      Attribute commitDebugOrigins = activeDebugOrigins;
+      activeDebugOrigins = enclosingStateDebugOrigins;
       if (failed(addPrimitive(plain ? "dff" : "dffe")))
         return failure();
+      activeDebugOrigins = commitDebugOrigins;
       imported = true;
     }
     SmallVector<Value> inputs{clock, reset};
@@ -3121,6 +3432,10 @@ LogicalResult ClockedMaterializer::bindStorage() {
         inputs[control] = make(ac::TableSplatOp::getOperationName(), {inputs[control]},
             {ac::TableType::get(builder.getContext(), table.getShape(), bit)}, {
             builder.getNamedAttr("shape", table.getShape())})->getResult(0);
+    if (Attribute origins = detail::mergeDebugOrigins(
+            builder.getContext(), states[index]->getAttr("ac.debug_origins"),
+            activeDebugOrigins))
+      states[index]->setAttr("ac.debug_origins", origins);
     states[index]->setOperands(inputs);
   }
   SmallVector<Value> outputs;
@@ -3147,7 +3462,10 @@ LogicalResult ClockedMaterializer::bindStorage() {
     if (!q) return source.emitOpError("missing forwarded state Q route");
     outputs.push_back(q);
   }
-  make(ac::YieldOp::getOperationName(), outputs, {});
+  auto sourceYield = cast<gfir::YieldOp>(source.getBody().front().getTerminator());
+  auto *loweredYield = make(ac::YieldOp::getOperationName(), outputs, {});
+  if (Attribute origins = sourceYield->getAttr("ac.debug_origins"))
+    loweredYield->setAttr("ac.debug_origins", origins);
   return success();
 }
 

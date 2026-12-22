@@ -228,20 +228,26 @@ def _publish_structured_final(
     *,
     replace: bool,
     locks: _PublicationLocks,
+    carry_debug_identities: bool = False,
 ) -> _PublicationResult:
     final = scratch / "final.ac"
-    # Refine the same private file that passed the GFIR manifest check.
-    _native_verify._run(
-        [
-            str(_native_helper("optimizer")),
-            str(package / "design.gfir.mlir"),
-            "--gfir-to-hwir",
-            "--ac-verify-hardware",
-            "-o",
-            str(final),
-        ],
-        "GFIR refinement",
-    )
+    # Refine the same private file that passed the GFIR manifest check. When the
+    # GFIR package recorded debug information, its validated sidecar is the only
+    # carrier of the private ACIR identities; hand them to the lowerer so HWIR
+    # debug can link each operation back to ACIR.
+    try:
+        manifest = json.loads((package / "gfir.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise _PublicationError("GFIR manifest is not readable JSON") from error
+    command = [str(_native_helper("optimizer")), str(package / "design.gfir.mlir")]
+    if carry_debug_identities:
+        if "debug" not in manifest:
+            raise _DriverError(
+                "--carry-debug-identities requires a GFIR package with debug info"
+            )
+        command.append(f"--attach-gfir-debug-origins=file={package / 'debug.json'}")
+    command += ["--gfir-to-hwir", "--ac-verify-hardware", "-o", str(final)]
+    _native_verify._run(command, "GFIR refinement")
     locks.filesystem.require_kind(final, "file")
 
     def build(stage: Path) -> None:
@@ -263,6 +269,7 @@ def _link_from_gfir(
     output: str | Path | None,
     replace: bool,
     filesystem: _PublicationFileSystem | None,
+    carry_debug_identities: bool = False,
 ) -> _PublicationResult:
     fs = filesystem or _PublicationFileSystem()
     source = _paths_for(package, fs)
@@ -339,7 +346,13 @@ def _link_from_gfir(
             if destination is None:
                 return _PublicationResult(committed=False)
             return _publish_structured_final(
-                snapshot, scratch, destination, actual, replace=replace, locks=locks
+                snapshot,
+                scratch,
+                destination,
+                actual,
+                replace=replace,
+                locks=locks,
+                carry_debug_identities=carry_debug_identities,
             )
 
 
@@ -483,6 +496,7 @@ def link_command(
     replace: bool = False,
     filesystem: _PublicationFileSystem | None = None,
     emit_debug_info: bool = False,
+    carry_debug_identities: bool = False,
 ) -> _PublicationResult:
     """``pycircuit link``: one closed unit set into one published program.
 
@@ -494,6 +508,10 @@ def link_command(
         raise _DriverError("execution requires timing or functional")
     if emit_debug_info and (from_gfir is not None or target != "gfir"):
         raise _DriverError("--emit-debug-info requires a fresh --target gfir link")
+    if carry_debug_identities and from_gfir is None:
+        raise _DriverError("--carry-debug-identities requires --from-gfir")
+    if carry_debug_identities and verify_only:
+        raise _DriverError("--carry-debug-identities forbids --verify-only")
     if from_gfir is not None:
         if (
             units
@@ -511,7 +529,11 @@ def link_command(
         elif target != "final" or output is None:
             raise _DriverError("--from-gfir refinement requires --target final and -o")
         return _link_from_gfir(
-            from_gfir, output=output, replace=replace, filesystem=filesystem
+            from_gfir,
+            output=output,
+            replace=replace,
+            filesystem=filesystem,
+            carry_debug_identities=carry_debug_identities,
         )
     if verify_only:
         raise _DriverError("--verify-only requires --from-gfir")

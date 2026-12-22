@@ -2,6 +2,7 @@
 // refinement turns those bindings into the common hardware graph directly.
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "LowerStructuredClocked.h"
+#include "LowerStructuredDebug.h"
 #include "LowerStructuredInputs.h"
 #include "Dialect/ACIR/HardwareSourceCheckPreflight.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
@@ -31,11 +32,15 @@ using namespace mlir;
 namespace acir {
 namespace {
 
-Value pureLoopConstant(OpBuilder &builder, Location loc, Type type, uint64_t value) {
+Value pureLoopConstant(OpBuilder &builder, Operation *source, Location loc,
+                       Type type, uint64_t value) {
   OperationState literal(loc, ac::BitsConstantOp::getOperationName());
   literal.addTypes(type);
   literal.addAttribute("value", ac::MathIntAttr::get(
       builder.getContext(), llvm::APSInt::getUnsigned(value)));
+  if (source)
+    if (Attribute origins = source->getAttr("ac.debug_origins"))
+      literal.addAttribute("ac.debug_origins", origins);
   return builder.create(literal)->getResult(0);
 }
 
@@ -59,8 +64,9 @@ void materializePureLoop(gfir::LoopOp loop, OpBuilder &builder, IRMapping &mappi
     local.map(body.getArguments().drop_front(), carries);
     for (Operation &operation : body.without_terminator()) {
       if (auto index = dyn_cast<gfir::OrdinalBitsOp>(operation)) {
-        local.map(index.getValue(), pureLoopConstant(builder, index.getLoc(),
-                                                    index.getValue().getType(), iteration));
+        local.map(index.getValue(),
+                  pureLoopConstant(builder, index, index.getLoc(),
+                                   index.getValue().getType(), iteration));
       } else if (auto nested = dyn_cast<gfir::LoopOp>(operation)) {
         materializePureLoop(nested, builder, local);
       } else {
@@ -74,7 +80,8 @@ void materializePureLoop(gfir::LoopOp loop, OpBuilder &builder, IRMapping &mappi
   mapping.map(loop.getResults().drop_back(), carries);
   auto natural = loop.getResults().back();
   if (!natural.use_empty())
-    mapping.map(natural, pureLoopConstant(builder, loop.getLoc(), natural.getType(), 1));
+    mapping.map(natural, pureLoopConstant(builder, loop, loop.getLoc(),
+                                          natural.getType(), 1));
 }
 
 bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
@@ -201,6 +208,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   OperationState definition(source.getLoc(), ac::ModuleOp::getOperationName());
   for (StringRef name : {"sym_name", "source_owner"})
     definition.addAttribute(name, source->getAttr(name));
+  if (Attribute origins = source->getAttr("ac.debug_origins"))
+    definition.addAttribute("ac.debug_origins", origins);
   detail::StructuredInputLayout inputLayout(facts, builder);
   auto inputTypes = std::move(inputLayout.types);
   auto inputNames = std::move(inputLayout.names);
@@ -361,12 +370,18 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addAttribute("occurrence",
                          instanceOccurrence(source, instance,
                                             found->second.ordinal, builder));
+      detail::addDebugOrigins(state, builder.getContext(),
+                              instance->getAttr("ac.debug_origins"),
+                              call->getAttr("ac.debug_origins"));
       if (program.namedClockDomains && child->clocked)
         state.addAttribute("ac.domain_bindings", instance->getAttr("domains"));
     } else {
       state.addTypes(operation.getResultTypes());
-      if (!isa<gfir::YieldOp>(operation))
+      if (!isa<gfir::YieldOp>(operation)) {
         state.addAttributes(operation.getAttrs());
+      } else if (Attribute origins = operation.getAttr("ac.debug_origins")) {
+        state.addAttribute("ac.debug_origins", origins);
+      }
       if (isa<gfir::RegisterOp>(operation))
         state.addAttribute("parameters", builder.getArrayAttr({}));
       else if (isa<gfir::ClockSourceOp>(operation))
@@ -403,7 +418,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     return one;
   };
   ac::HardwareAnalysis analysis(package);
-  auto project = [&](Value value, ArrayRef<StringAttr> path) -> FailureOr<Value> {
+  auto project = [&](Value value, ArrayRef<StringAttr> path,
+                     Attribute debugOrigins = {}) -> FailureOr<Value> {
     for (auto field : path) {
       auto declaration = analysis.lookupStruct(cast<ac::StructType>(value.getType()));
       auto position = llvm::find_if(declaration.getFields(), [&](Attribute raw) {
@@ -411,8 +427,12 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       });
       if (position == declaration.getFields().end()) return failure();
       auto type = cast<DictionaryAttr>(*position).getAs<TypeAttr>("type").getValue();
-      value = make(ac::StructGetOp::getOperationName(), {value}, {type}, {
-          builder.getNamedAttr("field", field)})->getResult(0);
+      Operation *projection = make(ac::StructGetOp::getOperationName(),
+                                   {value}, {type}, {
+          builder.getNamedAttr("field", field)});
+      if (debugOrigins)
+        projection->setAttr("ac.debug_origins", debugOrigins);
+      value = projection->getResult(0);
     }
     return value;
   };
@@ -440,11 +460,19 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
           break;
         }
         const auto &select = facts.availabilitySelects[item.index];
+        Operation *selectOperation =
+            facts.wires[select.wire].endpoint.value.getDefiningOp();
         const auto &endpoint = facts.wires[select.selector].endpoint;
         auto condition = project(mapping.lookup(endpoint.value), endpoint.path);
         auto yes = availability(select.yes), no = availability(select.no);
         if (failed(condition) || failed(yes) || failed(no)) return failure();
-        value = make(ac::BitsSelectOp::getOperationName(), {*condition, *yes, *no}, {bit})->getResult(0);
+        Operation *lowered = make(ac::BitsSelectOp::getOperationName(),
+                                  {*condition, *yes, *no}, {bit});
+        if (selectOperation)
+          if (Attribute origins =
+                  selectOperation->getAttr("ac.debug_origins"))
+            lowered->setAttr("ac.debug_origins", origins);
+        value = lowered->getResult(0);
         selections.try_emplace(item.index, value);
         break;
       }
@@ -452,8 +480,22 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
         return source.emitOpError("pure Module availability requires ordinary inputs and pure calls");
       }
       if (!value) return failure();
-      result = result ? make(ac::BitsBinaryOp::getOperationName(), {result, value}, {bit}, {
-          builder.getNamedAttr("opcode", builder.getStringAttr("and"))})->getResult(0) : value;
+      if (result) {
+        Operation *combined = make(ac::BitsBinaryOp::getOperationName(),
+                                   {result, value}, {bit}, {
+            builder.getNamedAttr("opcode", builder.getStringAttr("and"))});
+        Attribute origins;
+        for (Value input : {result, value})
+          if (Operation *producer = input.getDefiningOp())
+            origins = detail::mergeDebugOrigins(
+                builder.getContext(), origins,
+                producer->getAttr("ac.debug_origins"));
+        if (origins)
+          combined->setAttr("ac.debug_origins", origins);
+        result = combined->getResult(0);
+      } else {
+        result = value;
+      }
     }
     return result ? result : truth();
   };
@@ -472,7 +514,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       if (flattened) {
         for (const auto &input : child->inputAvailability) {
           if (input.port != port) continue;
-          auto value = project(mapped, input.path);
+          auto value = project(mapped, input.path,
+                               targetOp->getAttr("ac.debug_origins"));
           if (failed(value)) return failure();
           operands.push_back(*value);
         }
@@ -557,6 +600,8 @@ namespace detail {
 FailureOr<OwningOpRef<mlir::ModuleOp>>
 materializeStructuredHardware(mlir::ModuleOp package,
                               ac::detail::SourceCheckBudget *linkBudget) {
+  if (failed(verifyLoweringDebugOrigins(package)))
+    return failure();
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();

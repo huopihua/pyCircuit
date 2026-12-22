@@ -214,8 +214,16 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
           rawOccurrence = attributeSource(occurrence);
         }
       }
+      // A parsed artifact gives every operation the coordinates of the input
+      // text. A source map is a published inventory of authored declarations
+      // and effects, so an operation with no authored site reports no location
+      // rather than the line it happens to occupy in `final.ac`, a temporary
+      // `.acir` or `<stdin>`.
+      Location location = operation->getLoc();
+      if (package && ac::detail::isArtifactSourceLocation(location, package.getLoc()))
+        location = UnknownLoc::get(operation->getContext());
       result = append(operation->getName().getStringRef(),
-                      dyn_cast<DictionaryAttr>(rawOccurrence), operation->getLoc());
+                      dyn_cast<DictionaryAttr>(rawOccurrence), location);
     });
   if (failed(result))
     return failure();

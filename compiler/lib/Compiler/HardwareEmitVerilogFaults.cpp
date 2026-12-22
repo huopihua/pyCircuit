@@ -164,18 +164,38 @@ std::string sourceJson(MetadataPool &pool, Operation *op) {
     if (auto name = op->getAttrOfType<StringAttr>("instance_name"))
       if (auto module = op->getParentOfType<ac::ModuleOp>())
         location = pool.allocations.lookup({pool.sourceDefinition(module), name});
+  if (!location) {
+    // A synthetic control wire has no authored site; the artifact's own
+    // coordinates are not one either, so report null instead of a file the
+    // author never wrote.
+    Location candidate = op->getLoc();
+    auto package = op->getParentOfType<mlir::ModuleOp>();
+    if (package && !ac::detail::isArtifactSourceLocation(candidate, package.getLoc()))
+      location = candidate;
+  }
   if (!location)
-    location = op->getLoc();
+    return "null";
   auto cached = pool.locations.find(location);
   if (cached != pool.locations.end())
     return cached->second;
-  if (auto file = dyn_cast<FileLineColLoc>(location)) {
+  StringAttr path;
+  unsigned line = 0, column = 0;
+  if (auto range = dyn_cast<FileLineColRange>(location)) {
+    path = range.getFilename();
+    line = range.getStartLine();
+    column = range.getStartColumn();
+  } else if (auto file = dyn_cast<FileLineColLoc>(location)) {
+    path = file.getFilename();
+    line = file.getLine();
+    column = file.getColumn();
+  }
+  if (path) {
     std::string text;
     llvm::raw_string_ostream stream(text);
     stream << llvm::json::Value(
-        llvm::json::Object{{"path", file.getFilename().getValue()},
-                           {"line", file.getLine()},
-                           {"column", file.getColumn()}});
+        llvm::json::Object{{"path", path.getValue()},
+                           {"line", line},
+                           {"column", column}});
     pool.locations.try_emplace(location, text);
     return text;
   }

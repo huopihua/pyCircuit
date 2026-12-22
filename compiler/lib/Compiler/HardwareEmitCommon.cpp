@@ -36,19 +36,28 @@ void cppStringLiteral(raw_ostream &out, StringRef value) {
 
 Location sourceDiagnosticLocation(Operation *operation) {
   auto package = operation->getParentOfType<ModuleOp>();
-  auto reference =
+  auto sourceReference =
       operation->getAttrOfType<DenseI32ArrayAttr>("ac.source_site");
+  auto controlReference =
+      operation->getAttrOfType<DenseI32ArrayAttr>("ac.control_site");
   StringRef expected;
   if (isa<ac::SourceObserveOp>(operation))
     expected = "ac.observe";
   else if (isa<ac::SourceExpectOp>(operation))
     expected = "ac.expect";
+  auto reference = sourceReference;
+  if (!reference && controlReference) {
+    reference = controlReference;
+    expected = "ac.control";
+  }
   if (package && reference && !expected.empty())
     if (auto location = ac::detail::lookupAuthoredSiteLocation(
             package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
             reference, expected))
       return location;
   auto span = operation->getAttrOfType<DictionaryAttr>("ac.location");
+  if (!span)
+    span = operation->getAttrOfType<DictionaryAttr>("location");
   auto path = span ? span.getAs<StringAttr>("path") : StringAttr();
   auto line = span ? span.getAs<IntegerAttr>("line") : IntegerAttr();
   auto column = span ? span.getAs<IntegerAttr>("column") : IntegerAttr();
@@ -61,6 +70,15 @@ Location sourceDiagnosticLocation(Operation *operation) {
     return FileLineColRange::get(path, value(line), value(column), value(endLine),
                                  value(endColumn));
   }
+  // A package parsed from an artifact gives every operation the artifact's own
+  // coordinates. Those name the IR text handed to us, not the Python source the
+  // author wrote, so neither a diagnostic nor a generated `#line` directive may
+  // carry them: a temporary `.acir`, `final.ac` or `<stdin>` path is not a
+  // source position and is not stable across input modes. Report no position
+  // instead, matching what the HWIR debug exporter already records.
+  if (package && ac::detail::isArtifactSourceLocation(operation->getLoc(),
+                                                      package.getLoc()))
+    return UnknownLoc::get(operation->getContext());
   return operation->getLoc();
 }
 

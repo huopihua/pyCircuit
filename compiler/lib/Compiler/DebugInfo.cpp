@@ -608,6 +608,10 @@ LogicalResult collectStaticExpressions(Operation *operation,
 // abbreviated, and the document carries this legend so a reader holding only the
 // file can still recover the full name. The validator requires the legend
 // verbatim, so an abbreviation can never be silently redefined.
+// Every published provenance document declares its generation. The field is
+// required: a reader must never have to infer the format from which keys happen
+// to be present, and an unversioned file is a pre-versioning artifact.
+constexpr int64_t debugSchemaVersion = 1;
 constexpr llvm::StringLiteral debugKeyLegend =
     "{\"an\":\"anchor\",\"ao\":\"acir_origins\",\"asr\":\"authored_site_ref\","
     "\"i\":\"operation_id\",\"id\":\"authored_site_id\",\"k\":\"record_kind\","
@@ -709,7 +713,7 @@ std::string serialize(const Document &doc) {
   }
   out << "],\"stage\":";
   stringJSON(out, doc.stage);
-  out << "}\n";
+  out << ",\"version\":" << debugSchemaVersion << "}\n";
   out.flush();
   return text;
 }
@@ -767,32 +771,23 @@ FailureOr<Document> collect(
           if (op->getName().getStringRef() == "ac.source.module")
             opOwner = op->getAttrOfType<DictionaryAttr>("source_owner");
         } else if (stage == "gfir") {
-          auto a = op->getAttrOfType<DictionaryAttr>("source_owner"),
-               b = op->getAttrOfType<DictionaryAttr>("ac.source_owner");
-          if (a && b && a != b)
+          DictionaryAttr plain, dotted;
+          if (failed(ac::detail::resolveSourceOwnerAttributes(op, plain, dotted,
+                                                             error)))
             return WalkResult::interrupt();
-          opOwner = a ? a : b;
+          opOwner = plain ? plain : dotted;
         } else {
           // Only definitions own HWIR source records. Diagnose malformed
           // owner attributes on those operations instead of silently treating
           // an attribute of the wrong type as an absent owner.
           if (isa<ac::ModuleOp, ac::StructOp, ac::EnumOp>(op)) {
-            Attribute rawA = op->getAttr("source_owner");
-            Attribute rawB = op->getAttr("ac.source_owner");
-            auto a = dyn_cast_or_null<DictionaryAttr>(rawA);
-            auto b = dyn_cast_or_null<DictionaryAttr>(rawB);
-            if ((rawA && !a) || (rawB && !b)) {
-              error() << "HWIR debug source owner must be a dictionary";
+            DictionaryAttr plain, dotted;
+            if (failed(ac::detail::resolveSourceOwnerAttributes(
+                    op, plain, dotted, error)))
               return WalkResult::interrupt();
-            }
-            if (a && b && a != b) {
-              error() << "HWIR debug source owner attributes conflict";
-              return WalkResult::interrupt();
-            }
-            if (isa<ac::ModuleOp>(op))
-              opOwner = a;
-            else
-              opOwner = b;
+            // `ac::ModuleOp` owns through `source_owner`, struct/enum
+            // declarations through `ac.source_owner`.
+            opOwner = isa<ac::ModuleOp>(op) ? plain : dotted;
           }
         }
         if (opOwner && failed(ac::detail::verifySourceOwner(opOwner, error)))
@@ -802,16 +797,16 @@ FailureOr<Document> collect(
           return WalkResult::interrupt();
         OperationRow row{static_cast<uint32_t>(next++), source,
                          op->getName().getStringRef().str()};
-        auto locationKind = locationJSON(op->getLoc(), row.location, error);
+        // `reportableSourceLocation` owns the artifact rule, so the record and
+        // every other provenance artifact answer "is this authored?" identically.
+        Location reported = op->getLoc();
+        if (stage == "hwir")
+          reported = ac::detail::reportableSourceLocation(reported, module.getLoc());
+        auto locationKind = locationJSON(reported, row.location, error);
         if (failed(locationKind))
           return WalkResult::interrupt();
         row.locationKind = *locationKind;
         if (stage == "gfir" && !belongsToSource(op->getLoc(), doc.sources)) {
-          row.locationKind = OperationRow::LocationKind::Missing;
-          row.location.clear();
-        }
-        if (stage == "hwir" && ac::detail::isArtifactSourceLocation(
-                                   op->getLoc(), module.getLoc())) {
           row.locationKind = OperationRow::LocationKind::Missing;
           row.location.clear();
         }
@@ -871,17 +866,11 @@ FailureOr<Document> collect(
               return WalkResult::interrupt();
             row.locationDict = *text;
           }
-          Attribute rawA = op->getAttr("ac.origin");
-          Attribute rawB = op->getAttr("occurrence");
-          auto a = dyn_cast_or_null<DictionaryAttr>(rawA);
-          auto b = dyn_cast_or_null<DictionaryAttr>(rawB);
-          if ((rawA && !a) || (rawB && !b)) {
-            error() << "debug occurrence must be a dictionary";
+          DictionaryAttr imported, synthesized;
+          if (failed(ac::detail::resolveOccurrenceAttributes(
+                  op, imported, synthesized, error)))
             return WalkResult::interrupt();
-          }
-          if (a && b && a != b)
-            return WalkResult::interrupt();
-          if (auto occurrence = a ? a : b) {
+          if (auto occurrence = imported ? imported : synthesized) {
             auto json = occurrenceJSON(occurrence, error);
             if (failed(json))
               return WalkResult::interrupt();
@@ -889,9 +878,9 @@ FailureOr<Document> collect(
           }
         }
         if (stage == "gfir" || stage == "hwir") {
-          StringRef sourceSiteName =
-              stage == "gfir" ? "source_site" : "ac.source_site";
-          Attribute rawSourceSite = op->getAttr(sourceSiteName);
+          Attribute rawSourceSite = op->getAttr(
+              stage == "gfir" ? ac::detail::gfirAuthoredSiteReferenceAttr
+                              : ac::detail::authoredSiteReferenceAttr);
           Attribute rawControlSite = op->getAttr("ac.control_site");
           auto sourceSite =
               dyn_cast_or_null<DenseI32ArrayAttr>(rawSourceSite);
@@ -1311,7 +1300,23 @@ validateDebugInfoValue(StringRef text, const llvm::json::Value *parsed,
   auto stage = object ? object->getString("stage") : std::nullopt;
   auto sourcesValue = object ? object->getArray("sources") : nullptr;
   auto records = object ? object->getArray("records") : nullptr;
-  if (!object || object->size() != 5 || kind != "pycircuit-debug-info" ||
+  // Version problems get their own diagnostics: `version` exists so a reader
+  // never has to guess the generation from which keys happen to be present, and
+  // that only pays off if a rejected generation says so.
+  if (object && object->getInteger("version").value_or(0) != debugSchemaVersion) {
+    auto found = object->get("version");
+    if (!found)
+      return error() << "debug info has no version field; it predates schema "
+                        "versioning and cannot be read as version "
+                     << debugSchemaVersion;
+    if (!found->getAsInteger())
+      return error() << "debug info version must be an integer";
+    return error() << "debug info version "
+                   << *found->getAsInteger()
+                   << " is not supported by this toolchain (expected "
+                   << debugSchemaVersion << ")";
+  }
+  if (!object || object->size() != 6 || kind != "pycircuit-debug-info" ||
       !stage || (*stage != "acir" && *stage != "gfir" && *stage != "hwir") ||
       !sourcesValue || sourcesValue->empty() || !records)
     return error() << "debug info has an invalid top-level schema";

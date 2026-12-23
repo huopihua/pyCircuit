@@ -44,19 +44,22 @@ struct MetadataPool {
           return error() << "physical fault provenance requires a definition alias";
         sourceAliases.try_emplace(alias.getName(), authored.getRootReference());
       }
-      auto remember = [&](ac::detail::AuthoredSite site) {
-        if (site.anchor) {
-          auto definition = site.occurrence.getAs<DictionaryAttr>("site")
-                                .getAs<FlatSymbolRefAttr>("definition").getRootReference();
-          if (site.operation.getValue() == "ac.instance")
-            allocations.try_emplace(SourceAnchor{definition, site.anchor}, site.location);
-          else if (site.operation.getValue() == "ac.rule")
-            authoredRules.try_emplace(SourceAnchor{definition, site.anchor}, site.occurrence);
-        }
-        return success();
-      };
-      if (failed(ac::detail::readAuthoredSites(owner, groups, remember, error)))
+      // Decode through the shared table rather than walking the encoding here.
+      ac::detail::AuthoredSiteTable table;
+      if (failed(ac::detail::AuthoredSiteTable::read(owner, groups, table, error)))
         return failure();
+      for (const ac::detail::AuthoredSiteRecord &record : table.records()) {
+        const ac::detail::AuthoredSite &site = record.site;
+        if (!site.anchor)
+          continue;
+        auto definition = site.occurrence.getAs<DictionaryAttr>("site")
+                              .getAs<FlatSymbolRefAttr>("definition")
+                              .getRootReference();
+        if (site.operation.getValue() == "ac.instance")
+          allocations.try_emplace(SourceAnchor{definition, site.anchor}, site.location);
+        else if (site.operation.getValue() == "ac.rule")
+          authoredRules.try_emplace(SourceAnchor{definition, site.anchor}, site.occurrence);
+      }
     }
     return success();
   }
@@ -159,22 +162,33 @@ struct Record {
   }
 };
 std::string sourceJson(MetadataPool &pool, Operation *op) {
-  LocationAttr location = pool.controlSite(op).location;
-  if (!location)
+  // The fault metadata shares the position chain with every other producer:
+  // control reference, then the instance placement this pool derived, then the
+  // operation's own reportable location. A synthetic control wire has no
+  // authored site, and the artifact's own coordinates are not one either, so it
+  // reports null instead of a file the author never wrote.
+  auto package = op->getParentOfType<mlir::ModuleOp>();
+  auto sites = package ? package->getAttrOfType<ArrayAttr>(
+                             ac::detail::sourceSitesAttr)
+                       : ArrayAttr();
+  auto placement = [&]() -> std::optional<Location> {
     if (auto name = op->getAttrOfType<StringAttr>("instance_name"))
       if (auto module = op->getParentOfType<ac::ModuleOp>())
-        location = pool.allocations.lookup({pool.sourceDefinition(module), name});
-  if (!location) {
-    // A synthetic control wire has no authored site; the artifact's own
-    // coordinates are not one either, so report null instead of a file the
-    // author never wrote.
-    Location candidate = op->getLoc();
-    auto package = op->getParentOfType<mlir::ModuleOp>();
-    if (package && !ac::detail::isArtifactSourceLocation(candidate, package.getLoc()))
-      location = candidate;
-  }
-  if (!location)
+        if (auto location = pool.allocations.lookup(
+                {pool.sourceDefinition(module), name}))
+          return location;
+    return std::nullopt;
+  };
+  ac::detail::PositionPolicy policy;
+  policy.consultSourceSite = false;
+  policy.consultControlSite = true;
+  policy.useAuthoredSpan = false;
+  policy.useOperationLocation = true;
+  Location resolved = ac::detail::positionOf(
+      op, sites, package ? package.getLoc() : op->getLoc(), policy, placement);
+  if (isa<UnknownLoc>(resolved))
     return "null";
+  LocationAttr location = cast<LocationAttr>(resolved);
   auto cached = pool.locations.find(location);
   if (cached != pool.locations.end())
     return cached->second;

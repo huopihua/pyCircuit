@@ -189,7 +189,6 @@ def main():
         PYCIRCUIT_LINKER=args.linker,
         PYCIRCUIT_EMITTER=args.emitter,
         PYCIRCUIT_OPT=str(opt),
-        MAKEFLAGS="CFG_CXXFLAGS_PCH_I=-include",
     )
     commands, receipts, visibility, stages = [], [], [], []
 

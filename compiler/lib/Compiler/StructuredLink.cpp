@@ -1767,7 +1767,9 @@ private:
       if (!reference)
         return op->emitOpError(
             "authored source site is absent from the final source table");
-      op->setAttr(isa<gfir::EffectOp>(op) ? "source_site" : "ac.control_site",
+      op->setAttr(isa<gfir::EffectOp>(op)
+                      ? ac::detail::gfirAuthoredSiteReferenceAttr
+                      : ac::detail::controlSiteReferenceAttr,
                   reference);
     }
     return success();

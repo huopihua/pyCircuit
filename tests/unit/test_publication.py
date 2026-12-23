@@ -159,6 +159,26 @@ def test_first_publish_uses_only_fixed_control_names(tmp_path: Path) -> None:
     }
 
 
+def test_uninterrupted_publish_runs_semantic_validation_once(tmp_path: Path) -> None:
+    destination = tmp_path / "unit"
+    validations: list[Path] = []
+
+    def validate(path: Path, owner: Mapping[str, object]) -> None:
+        validations.append(path)
+        _validate(path, owner)
+
+    result = _publish_directory(
+        destination,
+        owner=OWNER,
+        build=_builder("first"),
+        validate=validate,
+    )
+
+    assert result.committed
+    assert len(validations) == 1
+    assert validations[0].name == "stage"
+
+
 @pytest.mark.parametrize("point", ["after_create_lock", "after_flush:owner.json.tmp"])
 def test_bootstrap_reenters_fixed_partial_states(tmp_path: Path, point: str) -> None:
     destination = tmp_path / "unit"

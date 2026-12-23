@@ -150,7 +150,6 @@ def main():
         PYCIRCUIT_LINKER=args.linker,
         PYCIRCUIT_EMITTER=args.emitter,
         PYCIRCUIT_OPT=str(optimizer),
-        MAKEFLAGS="CFG_CXXFLAGS_PCH_I=-include",
     )
     oracle = repo / "tests/compiler/oracles/history_slot_issue"
     inputs = [*fixtures.rglob("*"), *oracle.glob("*")]

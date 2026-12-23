@@ -24,5 +24,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "frontend.py"
-  }
+  },
+  "version": 1
 }

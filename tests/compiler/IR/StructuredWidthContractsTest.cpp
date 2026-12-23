@@ -243,6 +243,40 @@ TEST_F(StructuredWidthContractsTest, StaticSelectRequiresABooleanCondition) {
       << diagnostics;
 }
 
+// Pure-loop expansion materializes the natural-completion result as a Bits1
+// literal. When private debug identities were explicitly attached to the GFIR
+// input, that literal remains attributable to the loop it replaces.
+TEST_F(StructuredLoweredPackageTest,
+       PureLoopNaturalResultKeepsTheLoopDebugOrigin) {
+  package = lower(R"gfir(
+module attributes {gfir.contract = 1 : i64, ac.source_units = [{package = "checks", path = "loop.py"}]} {
+  gfir.module @top.Top() -> (!ac.bits<1>)
+      attributes {source_owner = {package = "checks", path = "loop.py"}, input_names = [], output_names = ["result"]} {
+    %natural = gfir.loop range 2 init() {ac.debug_origins = [{owner = {package = "checks", path = "loop.py"}, operation_id = 41 : i64}]} : () -> (!ac.bits<1>) {
+    ^bb0(%ordinal: i64):
+      gfir.step() : ()
+    }
+    gfir.yield %natural : !ac.bits<1>
+  }
+  gfir.root @top.Top kind "module" {domains = [], execution_policy = {reset = "strict"}}
+}
+)gfir");
+  ASSERT_TRUE(package) << diagnostics;
+
+  bool found = false;
+  package->walk([&](ac::BitsConstantOp constant) {
+    auto origins = constant->getAttrOfType<ArrayAttr>("ac.debug_origins");
+    if (!origins || origins.size() != 1)
+      return;
+    auto origin = dyn_cast<DictionaryAttr>(origins[0]);
+    auto operationID =
+        origin ? origin.getAs<IntegerAttr>("operation_id") : IntegerAttr();
+    if (operationID && operationID.getValue().getZExtValue() == 41)
+      found = true;
+  });
+  EXPECT_TRUE(found) << "natural-result literal lost the gfir.loop origin";
+}
+
 class StructuredMemoryPortContractsTest : public StructuredLoweredPackageTest {
 protected:
   void lowerLane() {

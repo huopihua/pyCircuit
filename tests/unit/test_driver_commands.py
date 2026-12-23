@@ -624,6 +624,22 @@ def test_link_debug_option_requires_a_fresh_gfir_link(
     assert "--emit-debug-info requires --target gfir" in cli.stderr
 
 
+def test_carry_debug_identities_requires_from_gfir() -> None:
+    cli = _cli(
+        "link",
+        "unit",
+        "--top",
+        "demo.Top",
+        "-o",
+        "final.ac",
+        "--carry-debug-identities",
+    )
+
+    assert cli.code == 2
+    assert cli.argparse_exit
+    assert "--carry-debug-identities requires --from-gfir" in cli.stderr
+
+
 def test_compile_receipt_follows_the_source_file_stem(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

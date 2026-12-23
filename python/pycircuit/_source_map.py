@@ -71,8 +71,11 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
             "source",
             "generated_files",
             "origins",
+            "version",
         }:
             raise _PublicationError("source map fields are not closed")
+        if value["version"] != 1:
+            raise _PublicationError("source map version is not supported")
         if (
             value["kind"] != "pycircuit-source-map"
             or value["source"] != group["source"]

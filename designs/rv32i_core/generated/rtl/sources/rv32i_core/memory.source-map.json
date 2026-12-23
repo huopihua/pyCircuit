@@ -18,5 +18,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "memory.py"
-  }
+  },
+  "version": 1
 }

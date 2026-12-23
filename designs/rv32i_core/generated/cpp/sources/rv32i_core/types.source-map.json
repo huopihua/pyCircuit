@@ -58,5 +58,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "types.py"
-  }
+  },
+  "version": 1
 }

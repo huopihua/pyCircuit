@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import multiprocessing
 import os
@@ -69,6 +70,7 @@ def _receipt(
     arguments: list[object] | None = None,
     files: Mapping[str, str] = FILE_ROLES,
     source_groups: list[dict[str, object]] | None = None,
+    debug_document: bytes | None = None,
 ) -> dict[str, object]:
     source = dict(owner["source"])  # type: ignore[arg-type]
     if source_groups is None:
@@ -80,7 +82,7 @@ def _receipt(
                 "files": ["f.data", "b.data", "a.data"],
             },
         ]
-    return {
+    receipt = {
         "kind": "pycircuit-generated",
         "target": owner["target"],
         "entry": {
@@ -91,6 +93,12 @@ def _receipt(
         "files": [{"path": path, "role": files[path]} for path in sorted(files)],
         "source_groups": source_groups,
     }
+    if debug_document is not None:
+        receipt["debug"] = {
+            "path": "debug.json",
+            "sha256": hashlib.sha256(debug_document).hexdigest(),
+        }
+    return receipt
 
 
 def _write_bundle(
@@ -201,13 +209,24 @@ def test_debug_role_is_a_single_sidecar_outside_source_groups(
             "source": {"package": "demo", "path": "root.py"},
             "generated_files": ["a.data", "b.data"],
             "origins": [],
+            "version": 1,
+        },
+        separators=(",", ":"),
+    ).encode()
+    debug_document = json.dumps(
+        {
+            "kind": "pycircuit-debug-info",
+            "records": [],
+            "sources": [{"package": "demo", "path": "root.py"}],
+            "stage": "hwir",
+            "version": 1,
         },
         separators=(",", ":"),
     ).encode()
     files = {
         **FILE_BYTES,
         "f.data": source_map,
-        "debug.json": b"canonical debug\n",
+        "debug.json": debug_document,
     }
     roles = {**FILE_ROLES, "debug.json": "debug"}
     receipt = _receipt(
@@ -218,6 +237,7 @@ def test_debug_role_is_a_single_sidecar_outside_source_groups(
                 "files": ["a.data", "b.data", "f.data"],
             }
         ],
+        debug_document=debug_document,
     )
     _write_bundle(destination, receipt=receipt, files=files)
     verified: list[tuple[Path, str]] = []
@@ -248,6 +268,88 @@ def test_debug_role_is_a_single_sidecar_outside_source_groups(
 
     assert verified == [(destination / "debug.json", "hwir")]
     assert all("debug.json" not in group["files"] for group in receipt["source_groups"])
+
+
+def test_debug_sources_must_match_the_published_source_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "generated"
+    source_map = json.dumps(
+        {
+            "kind": "pycircuit-source-map",
+            "source": {"package": "demo", "path": "root.py"},
+            "generated_files": ["a.data", "b.data"],
+            "origins": [],
+            "version": 1,
+        },
+        separators=(",", ":"),
+    ).encode()
+    debug_document = json.dumps(
+        {
+            "kind": "pycircuit-debug-info",
+            "records": [],
+            "sources": [{"package": "demo", "path": "elsewhere.py"}],
+            "stage": "hwir",
+            "version": 1,
+        },
+        separators=(",", ":"),
+    ).encode()
+    files = {**FILE_BYTES, "f.data": source_map, "debug.json": debug_document}
+    roles = {**FILE_ROLES, "debug.json": "debug"}
+    receipt = _receipt(
+        files=roles,
+        source_groups=[
+            {
+                "source": {"package": "demo", "path": "root.py"},
+                "files": ["a.data", "b.data", "f.data"],
+            }
+        ],
+        debug_document=debug_document,
+    )
+    _write_bundle(destination, receipt=receipt, files=files)
+    monkeypatch.setattr(
+        "pycircuit._source_map.verify_debug_info", lambda path, stage: None
+    )
+    monkeypatch.setattr(
+        "pycircuit._source_map.native_helper", lambda _kind: Path("pycircuit-emit")
+    )
+    monkeypatch.setattr(
+        "pycircuit._source_map.subprocess.run",
+        lambda *args, **kwargs: type(
+            "Completed",
+            (),
+            {"returncode": 0, "stdout": '{"path":"f.data"}\n', "stderr": ""},
+        )(),
+    )
+    from pycircuit._source_map import _validate_emitted_bundle
+
+    with pytest.raises(_PublicationError, match="debug sources"):
+        _validate_emitted_bundle(destination, OWNER)
+
+
+def test_debug_descriptor_digest_binds_the_published_file(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "generated"
+    debug_document = b'{"kind":"pycircuit-debug-info","records":[],"sources":[{"package":"demo","path":"root.py"}],"stage":"hwir","version":1}\n'
+    files = {**FILE_BYTES, "debug.json": debug_document}
+    roles = {**FILE_ROLES, "debug.json": "debug"}
+    receipt = _receipt(files=roles, debug_document=debug_document)
+    _write_bundle(destination, receipt=receipt, files=files)
+
+    # Replacing the payload without updating the descriptor is rejected.
+    (destination / "debug.json").write_bytes(debug_document + b" ")
+    with pytest.raises(_PublicationError, match="debug digest"):
+        _validate_generated_bundle(destination, OWNER)
+
+    # Omitting the descriptor while registering the file is rejected too.
+    _write_bundle(
+        destination,
+        receipt={key: value for key, value in receipt.items() if key != "debug"},
+        files={**files, "debug.json": debug_document},
+    )
+    with pytest.raises(_PublicationError, match="debug descriptor"):
+        _validate_generated_bundle(destination, OWNER)
 
 
 @pytest.mark.parametrize(

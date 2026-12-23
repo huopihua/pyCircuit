@@ -406,10 +406,25 @@ LogicalResult emitCppRootCheckValidator(HardwareEmitContext &context,
   }
   // Physical faults precede every source guard. All evaluations are frozen by
   // Work, including check-only transactions without any storage leaf.
-  for (const auto &sampling : plan.samplingOccurrences) {
+  for (auto [occurrenceIndex, sampling] :
+       llvm::enumerate(plan.samplingOccurrences)) {
     auto owner = address(context, sampling.ownerOccurrence);
     auto local = samplingIndex(context, sampling.ordinal);
     if (failed(owner) || failed(local))
+      return failure();
+    const ac::HardwareCheckBinding *authored = nullptr;
+    for (const auto &check : plan.checks) {
+      if (check.samplingOccurrenceIndex != occurrenceIndex)
+        continue;
+      authored = &plan.bindings[check.bindingIndex];
+      break;
+    }
+    if (!authored)
+      return context.package.emitOpError()
+             << "native sampling occurrence has no authored check";
+    auto location = jsonLiteral(authored->location, authored->expect);
+    auto id = jsonLiteral(authored->checkID, authored->expect);
+    if (failed(location) || failed(id))
       return failure();
     out << "    {\n      const auto &pyc_sampling = " << owner->object
         << "->pyc_get_sampling_evaluation_" << *local << "(" << owner->lane
@@ -421,7 +436,8 @@ LogicalResult emitCppRootCheckValidator(HardwareEmitContext &context,
         << ", pyc_sampling.fault == gfsim::SampledClockFault::UnknownClock ? "
         << viewLiteral("sampled clock is unknown") << " : "
         << viewLiteral("sampled reset is unknown")
-        << ", {}, {}, {}};\n        return false;\n      }\n    }\n";
+        << ", {}, " << *location << ", " << *id
+        << "};\n        return false;\n      }\n    }\n";
   }
   // Guard faults precede ordinary and body assertions. Preserve the
   // validated occurrence/registration order within each phase.

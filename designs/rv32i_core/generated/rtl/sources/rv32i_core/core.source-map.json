@@ -48,5 +48,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "core.py"
-  }
+  },
+  "version": 1
 }

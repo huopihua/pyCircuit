@@ -126,15 +126,20 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
     rows.push_back({operation.str(), std::move(*origin), std::move(*where)});
     return success();
   };
-  if (sites.first &&
-      failed(ac::detail::readAuthoredSites(
-          unit.owner, sites.first,
-          [&](ac::detail::AuthoredSite site) -> LogicalResult {
+  ac::detail::AuthoredSiteTable table;
+  if (sites.first && failed(ac::detail::AuthoredSiteTable::read(
+                         unit.owner, sites.first, table, emitError)))
+    return failure();
+  if (sites.first) {
+    // The table is decoded once above; this loop only applies source-map policy
+    // to the rows it yields.
+    for (const ac::detail::AuthoredSiteRecord &record : table.records()) {
+            const ac::detail::AuthoredSite &site = record.site;
             auto operation = site.operation.getValue();
             // Physical fault controls use the table for attribution. Public
             // source maps inventory authored declarations and effects.
             if (operation == "ac.control")
-              return success();
+              continue;
             if (!llvm::is_contained(
                     ArrayRef<StringRef>{"ac.module", "ac.struct", "ac.enum",
                                         "ac.rule", "ac.instance", "ac.expect",
@@ -149,10 +154,10 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
               if (!anchors.insert({definition, site.anchor}).second)
                 return emitError() << "duplicate authored source identity";
             }
-            return append(operation, site.occurrence, site.location);
-          },
-          emitError)))
-    return failure();
+            if (failed(append(operation, site.occurrence, site.location)))
+              return failure();
+    }
+  }
 
   LogicalResult result = success();
   for (Operation *definition : unit.declarations)
@@ -220,8 +225,8 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
       // rather than the line it happens to occupy in `final.ac`, a temporary
       // `.acir` or `<stdin>`.
       Location location = operation->getLoc();
-      if (package && ac::detail::isArtifactSourceLocation(location, package.getLoc()))
-        location = UnknownLoc::get(operation->getContext());
+      if (package)
+        location = ac::detail::reportableSourceLocation(location, package.getLoc());
       result = append(operation->getName().getStringRef(),
                       dyn_cast<DictionaryAttr>(rawOccurrence), location);
     });
@@ -266,11 +271,14 @@ FailureOr<std::string> serializeMap(DictionaryAttr owner,
   }
   llvm::json::Object source{{"package", package.getValue().str()},
                             {"path", path.getValue().str()}};
+  // A published provenance document declares its generation: a reader must never
+  // infer the format from which keys happen to be present.
   llvm::json::Object map{
       {"kind", "pycircuit-source-map"},
       {"source", std::move(source)},
       {"generated_files", std::move(generatedFiles)},
       {"origins", std::move(originArray)},
+      {"version", 1},
   };
   std::string text;
   llvm::raw_string_ostream output(text);
@@ -279,13 +287,15 @@ FailureOr<std::string> serializeMap(DictionaryAttr owner,
   output << '\n';
   output.flush();
 
+  // Reparse only to prove serialization preserved the content. Shape and field
+  // rules are `validateMapText`'s job and are checked below; restating them here
+  // is how one schema change comes to need two edits.
   auto parsed = llvm::json::parse(text);
   if (!parsed)
     return emitError() << "native source map JSON failed to parse";
   auto parsedMap = parsed->getAsObject();
-  if (!parsedMap || parsedMap->size() != 4 || !parsedMap->getString("kind") ||
-      *parsedMap->getString("kind") != "pycircuit-source-map")
-    return emitError() << "native source map JSON failed schema validation";
+  if (!parsedMap)
+    return emitError() << "native source map is not a JSON object";
   auto parsedSource = parsedMap->getObject("source");
   if (!parsedSource || parsedSource->size() != 2 ||
       parsedSource->getString("package") != package.getValue() ||
@@ -325,8 +335,10 @@ LogicalResult validateMapText(StringRef text, MLIRContext &context,
   auto source = map ? map->getObject("source") : nullptr;
   auto files = map ? map->getArray("generated_files") : nullptr;
   auto origins = map ? map->getArray("origins") : nullptr;
-  if (!map || map->size() != 4 || !kind || *kind != "pycircuit-source-map" ||
-      !source || source->size() != 2 || !files || !origins)
+  auto version = map ? map->getInteger("version") : std::nullopt;
+  if (!map || map->size() != 5 || !kind || *kind != "pycircuit-source-map" ||
+      !version || *version != 1 || !source || source->size() != 2 || !files ||
+      !origins)
     return emitError() << "source map has unknown, missing or mistyped fields";
   auto package = source->getString("package");
   auto path = source->getString("path");

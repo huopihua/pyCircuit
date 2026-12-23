@@ -418,7 +418,6 @@ def forge_ticks_owner(final):
     leaf_identity, _ = balanced_dictionary(leaf_line, "ac.observation_id = ")
     _, leaf_registration_end = balanced_dictionary(leaf_identity, "registration = ")
     leaf_site, _ = balanced_dictionary(leaf_identity, "site = ", leaf_registration_end)
-    leaf_location, _ = balanced_dictionary(leaf_line, "ac.location = ")
     ticks_identity, _ = balanced_dictionary(ticks_line, "ac.observation_id = ")
     ticks_registration, ticks_registration_end = balanced_dictionary(
         ticks_identity, "registration = "
@@ -444,8 +443,6 @@ def forge_ticks_owner(final):
     )
     old_identity, identity_end = balanced_dictionary(ticks_line, "ac.observation_id = ")
     rewritten = ticks_line.replace(old_identity, relocated_identity, 1)
-    old_location, _ = balanced_dictionary(rewritten, "ac.location = ")
-    rewritten = rewritten.replace(old_location, leaf_location, 1)
     assert rewritten != ticks_line and identity_end > 0
     final.write_text(text.replace(ticks_line, rewritten, 1))
 

@@ -5,5 +5,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "arithmetic.py"
-  }
+  },
+  "version": 1
 }

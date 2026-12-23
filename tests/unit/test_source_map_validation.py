@@ -33,6 +33,7 @@ def _map(
         "source": SOURCE,
         "generated_files": [GENERATED_PATH] if generated is None else generated,
         "origins": [] if origins is None else origins,
+        "version": 1,
     }
 
 

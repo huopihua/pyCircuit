@@ -72,7 +72,8 @@ HWIR 三个阶段。三个阶段均按同一顺序展开：先确定输入和挂
 
 - 已有 `FinalSourceMap`（`compiler/lib/Compiler/FinalSourceMap.{h,cpp}`），只在
   **最终 emit 阶段**为每个 SourceOwner 产出一份 `role="source-map"` 的 JSON，
-  字段为 `{operation, origin, location}`。
+  顶层字段为 `{generated_files, kind, origins, source, version}`；每条 `origins`
+  记录的字段为 `{operation, origin, location}`。
   - `origin` = Occurrence 字典（`ac.origin` 属性），`location` = MLIR Location。
   - 依赖 `SourceProvenance.h` 的 `AuthoredSite` / `lookupAuthoredSite` /
     `decodeAuthoredLocation` / `authoredSiteSpan`。
@@ -128,11 +129,26 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 
 ### 统一 schema（唯一确定，无备选）
 
-顶层对象只允许且必须包含五个字段：`keys`、`kind`、`stage`、`sources`、`records`。
-`kind` 固定为 `"pycircuit-debug-info"`；`stage` 只允许 `"acir"`、`"gfir"`、
-`"hwir"`；`sources` 和 `records` 都必须是数组；`keys` 是字段名图例（见下）。
-未知顶层字段必须拒绝。每条 record 必须有 `source` 字段，其值按下述阶段规则为整数
+顶层对象只允许且必须包含六个字段：`keys`、`kind`、`stage`、`sources`、`records`、
+`version`。`kind` 固定为 `"pycircuit-debug-info"`；`stage` 只允许 `"acir"`、
+`"gfir"`、`"hwir"`；`sources` 和 `records` 都必须是数组；`keys` 是字段名图例
+（见下）；`version` 是整数 `1`，标识当前代数（见"产物版本号"）。未知顶层字段必须
+拒绝，`version` 缺失或不是 `1` 的文档必须拒绝：读者不得靠"出现了哪些键"去猜格式。每条 record 必须有 `source` 字段，其值按下述阶段规则为整数
 索引或 `null`，**不做 "record 自带 owner"的备选方案**。
+
+### 产物版本号（合同）
+
+两种 provenance 产物都必须在顶层声明 `version`：
+
+| 产物 | 顶层字段 | 当前值 |
+| --- | --- | --- |
+| `debug.json` | `version` | `1` |
+| `*.source-map.json` | `version` | `1` |
+
+`version` **必填**：缺失即为版本化之前的旧产物，当前 validator 一律拒绝。
+新增字段、改变字段含义或改变缩写图例，都必须递增该值；消费者按 `version` 分支，
+而不是按"存在哪些键"推断。`version` 与排序无关地固定在末尾输出，保证 canonical
+字节可复现。
 
 ### 字段名缩写与 key 图例（合同）
 
@@ -396,7 +412,8 @@ uint32。segment 不允许额外字段。block argument 必须使用完整路径
     }
   ],
   "sources": [{"package": "pkg.a", "path": "a.py"}],
-  "stage": "acir"
+  "stage": "acir",
+  "version": 1
 }
 ```
 

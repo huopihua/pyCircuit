@@ -36,6 +36,8 @@ target_link_libraries(pycircuit-test-field-dependencies PRIVATE
 add_acir_api_test(ACIRSourceValueSemanticsTests SourceValueSemanticsTest.cpp)
 add_acir_api_test(ACIRDebugInfoTests DebugInfoTest.cpp)
 target_link_libraries(ACIRDebugInfoTests PRIVATE ACIRDebugInfo ACIRDebugInfoGFIR)
+add_acir_api_test(ACIREmitDiagnosticLocationTests EmitDiagnosticLocationTest.cpp)
+target_link_libraries(ACIREmitDiagnosticLocationTests PRIVATE ACIRCodegen)
 # Containment probes: each links exactly one layer target; no archives
 # above that layer may appear on the resolved link line (verify-layering).
 add_executable(ACIRGFIRStandaloneTests GFIRStandaloneTest.cpp)

@@ -19,5 +19,6 @@
   "source": {
     "package": "rv32i_core",
     "path": "writeback.py"
-  }
+  },
+  "version": 1
 }

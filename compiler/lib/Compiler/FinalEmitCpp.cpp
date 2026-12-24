@@ -471,8 +471,9 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
 }
 
 FailureOr<FinalCppSourceParts>
-emitCppSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis) {
-  HardwareEmitContext context(package, analysis);
+emitCppSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis,
+                   const ac::ProvenanceResolver *provenance) {
+  HardwareEmitContext context(package, analysis, false, provenance);
   // Native preparation builds the shared observation and source-check plans.
   // Closed systems and checked module roots consume reachable checks through
   // their generated execution boundary. Checks belonging only to unselected

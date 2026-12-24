@@ -13,68 +13,14 @@ namespace acir::compiler {
 namespace {
 // Lifetime is one emission of a verified snapshot. Only static JSON is cached.
 struct MetadataPool {
-  using SourceAnchor = std::pair<StringAttr, StringAttr>;
-  ArrayAttr sourceSites;
-  llvm::DenseMap<StringAttr, StringAttr> sourceAliases;
-  llvm::DenseMap<SourceAnchor, LocationAttr> allocations;
-  llvm::DenseMap<SourceAnchor, DictionaryAttr> authoredRules;
+  const ac::ProvenanceResolver &provenance;
   llvm::DenseMap<Attribute, std::string> attributes;
   llvm::DenseMap<Operation *, std::string> rules;
   llvm::DenseMap<Attribute, std::string> locations;
   llvm::StringMap<unsigned> indices;
   SmallVector<std::string> fragments;
-
-  LogicalResult indexSourceSites(ModuleOp package) {
-    sourceSites = package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr);
-    auto error = [&] { return package.emitOpError(); };
-    if (!sourceSites)
-      return success();
-    for (Attribute raw : sourceSites) {
-      auto record = dyn_cast<ArrayAttr>(raw);
-      if (!record || record.size() != 3)
-        return error() << "physical fault provenance requires a source table record";
-      auto owner = dyn_cast<DictionaryAttr>(record[0]);
-      auto groups = dyn_cast<ArrayAttr>(record[1]);
-      auto aliases = dyn_cast<DictionaryAttr>(record[2]);
-      if (!owner || !groups || !aliases)
-        return error() << "physical fault provenance has an invalid source table";
-      for (auto alias : aliases) {
-        auto authored = dyn_cast<FlatSymbolRefAttr>(alias.getValue());
-        if (!authored)
-          return error() << "physical fault provenance requires a definition alias";
-        sourceAliases.try_emplace(alias.getName(), authored.getRootReference());
-      }
-      // Decode through the shared table rather than walking the encoding here.
-      ac::detail::AuthoredSiteTable table;
-      if (failed(ac::detail::AuthoredSiteTable::read(owner, groups, table, error)))
-        return failure();
-      for (const ac::detail::AuthoredSiteRecord &record : table.records()) {
-        const ac::detail::AuthoredSite &site = record.site;
-        if (!site.anchor)
-          continue;
-        auto definition = site.occurrence.getAs<DictionaryAttr>("site")
-                              .getAs<FlatSymbolRefAttr>("definition")
-                              .getRootReference();
-        if (site.operation.getValue() == "ac.instance")
-          allocations.try_emplace(SourceAnchor{definition, site.anchor}, site.location);
-        else if (site.operation.getValue() == "ac.rule")
-          authoredRules.try_emplace(SourceAnchor{definition, site.anchor}, site.occurrence);
-      }
-    }
-    return success();
-  }
-
-  ac::detail::AuthoredSiteReference controlSite(Operation *op) const {
-    return ac::detail::lookupAuthoredSite(
-        sourceSites, op->getAttrOfType<DenseI32ArrayAttr>("ac.control_site"), "ac.control");
-  }
-
-  StringAttr sourceDefinition(ac::ModuleOp module) const {
-    auto symbol = module.getSymNameAttr();
-    if (auto original = sourceAliases.lookup(symbol))
-      return original;
-    return symbol;
-  }
+  explicit MetadataPool(const ac::ProvenanceResolver &provenance)
+      : provenance(provenance) {}
 
   std::string expression(StringRef json) {
     auto [entry, inserted] = indices.try_emplace(json, fragments.size());
@@ -167,28 +113,11 @@ std::string sourceJson(MetadataPool &pool, Operation *op) {
   // operation's own reportable location. A synthetic control wire has no
   // authored site, and the artifact's own coordinates are not one either, so it
   // reports null instead of a file the author never wrote.
-  auto package = op->getParentOfType<mlir::ModuleOp>();
-  auto sites = package ? package->getAttrOfType<ArrayAttr>(
-                             ac::detail::sourceSitesAttr)
-                       : ArrayAttr();
-  auto placement = [&]() -> std::optional<Location> {
-    if (auto name = op->getAttrOfType<StringAttr>("instance_name"))
-      if (auto module = op->getParentOfType<ac::ModuleOp>())
-        if (auto location = pool.allocations.lookup(
-                {pool.sourceDefinition(module), name}))
-          return location;
-    return std::nullopt;
-  };
-  ac::detail::PositionPolicy policy;
-  policy.consultSourceSite = false;
-  policy.consultControlSite = true;
-  policy.useAuthoredSpan = false;
-  policy.useOperationLocation = true;
-  Location resolved = ac::detail::positionOf(
-      op, sites, package ? package.getLoc() : op->getLoc(), policy, placement);
-  if (isa<UnknownLoc>(resolved))
-    return "null";
-  LocationAttr location = cast<LocationAttr>(resolved);
+  auto resolved = pool.provenance.position(
+      op, ac::ProvenancePositionPolicy::RuntimeFault);
+  if (!resolved.location)
+    return std::string("null");
+  LocationAttr location = resolved.location;
   auto cached = pool.locations.find(location);
   if (cached != pool.locations.end())
     return cached->second;
@@ -214,7 +143,7 @@ std::string sourceJson(MetadataPool &pool, Operation *op) {
     return text;
   }
   pool.locations.try_emplace(location, "null");
-  return "null";
+  return std::string("null");
 }
 FailureOr<std::string> metadata(MetadataPool &pool, Attribute value,
                                 Operation *site) {
@@ -236,7 +165,10 @@ FailureOr<std::string> ruleJson(MetadataPool &pool, ac::RuleOp rule) {
     return found->second;
   Attribute authored;
   if (auto module = rule->getParentOfType<ac::ModuleOp>())
-    authored = pool.authoredRules.lookup({pool.sourceDefinition(module), rule.getNameAttr()});
+    if (const auto *site = pool.provenance.findAnchored(
+            pool.provenance.authoredDefinition(module.getSymNameAttr()),
+            "ac.rule", rule.getNameAttr()))
+      authored = site->authored.occurrence;
   if (!authored)
     authored = rule->getAttr("declaration");
   if (!authored)
@@ -250,14 +182,19 @@ FailureOr<std::string> ruleJson(MetadataPool &pool, ac::RuleOp rule) {
   return json;
 }
 FailureOr<std::string> controlRuleJson(MetadataPool &pool, Operation *op) {
-  auto control = pool.controlSite(op);
-  if (!control.location || !control.anchor)
+  auto control = pool.provenance.controlSite(
+      op, [&] { return op->emitOpError(); });
+  if (failed(control))
+    return failure();
+  if (!*control || !(*control)->authored.anchor)
     return ruleJson(pool, op->getParentOfType<ac::RuleOp>());
-  auto occurrence = metadata(
-      pool, pool.authoredRules.lookup({control.definition.getRootReference(), control.anchor}), op);
+  const auto *rule = pool.provenance.findAnchored(
+      (*control)->definition, "ac.rule", (*control)->authored.anchor);
+  Attribute authored = rule ? Attribute(rule->authored.occurrence) : Attribute();
+  auto occurrence = metadata(pool, authored, op);
   if (failed(occurrence))
     return failure();
-  return "{\"name\":" + jsonString(control.anchor.getValue()) +
+  return "{\"name\":" + jsonString((*control)->authored.anchor.getValue()) +
          ",\"occurrence\":" + *occurrence + "}";
 }
 struct Address {
@@ -484,9 +421,7 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
     destination << "    end\n  endtask\n`endif\n";
     return success();
   }
-  MetadataPool pool;
-  if (failed(pool.indexSourceSites(context.package)))
-    return failure();
+  MetadataPool pool(context.provenance());
   OwnerCache owners(context.sourceChecks().owners.size());
   TraceCache traces;
   std::string body;

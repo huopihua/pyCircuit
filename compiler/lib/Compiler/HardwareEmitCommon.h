@@ -1,5 +1,6 @@
 #ifndef PYCIRCUIT_HARDWARE_EMIT_COMMON_H
 #define PYCIRCUIT_HARDWARE_EMIT_COMMON_H
+#include "Dialect/ACIR/ProvenanceResolver.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/HardwareClockSources.h"
 #include "llvm/ADT/DenseMap.h"
@@ -12,8 +13,8 @@
 #include <string>
 #include <utility>
 namespace acir::compiler {
-mlir::Location sourceDiagnosticLocation(mlir::Operation *operation);
-mlir::LogicalResult emitUnsupportedInstrumentation(mlir::Operation *operation);
+mlir::LogicalResult emitUnsupportedInstrumentation(mlir::Operation *operation,
+                                                   mlir::Location location);
 
 struct EmitNames {
   std::string cppQualified;
@@ -39,7 +40,8 @@ struct RtlPackageDependencies {
 class HardwareEmitContext {
 public:
   HardwareEmitContext(mlir::ModuleOp package, ac::HardwareAnalysis &analysis,
-                      bool physical = false);
+                      bool physical = false,
+                      const ac::ProvenanceResolver *provenance = nullptr);
   mlir::LogicalResult prepare();
   bool isSystem();
   bool managesChecks();
@@ -48,6 +50,12 @@ public:
   bool batchesPhysicalEvents() const;
   const ac::HardwareClockSourcePlan *causalClocks() const {
     return clockSources_ ? &*clockSources_ : nullptr;
+  }
+  mlir::Location sourceLocation(mlir::Operation *operation) const;
+  mlir::Location diagnosticLocation(mlir::Operation *operation) const;
+  const ac::ProvenanceResolver &provenance() const {
+    assert(provenanceView_ && "emission context must be prepared");
+    return *provenanceView_;
   }
   const ac::HardwarePhysicalProjection &physicalProjection() const {
     return *physicalProjection_;
@@ -127,6 +135,9 @@ private:
   std::optional<ac::HardwarePhysicalProjection> physicalProjection_;
   std::optional<ac::HardwareSourceCheckPlan> sourceChecks_;
   std::optional<ac::HardwareClockSourcePlan> clockSources_;
+  std::optional<ac::ProvenanceResolver> provenance_;
+  const ac::ProvenanceResolver *externalProvenance_ = nullptr;
+  const ac::ProvenanceResolver *provenanceView_ = nullptr;
   llvm::DenseMap<mlir::Operation *, EmitNames> names_;
 };
 mlir::LogicalResult emitHardwareCppDefinition(HardwareEmitContext &context,

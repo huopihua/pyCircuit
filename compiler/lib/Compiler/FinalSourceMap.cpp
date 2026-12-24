@@ -3,6 +3,7 @@
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/EntryBoundary.h"
 #include "Dialect/ACIR/SourceProvenance.h"
+#include "Dialect/ACIR/ProvenanceResolver.h"
 #include "FinalCppNames.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -112,7 +113,7 @@ bool safeRelativePath(StringRef path) {
 
 FailureOr<SmallVector<OriginRow>>
 collectOrigins(const ac::FinalSourceUnitView &unit,
-               std::pair<ArrayAttr, DictionaryAttr> sites,
+               const ac::ProvenanceResolver &provenance,
                ac::detail::EmitError emitError) {
   SmallVector<OriginRow> rows;
   auto *context = unit.owner.getContext();
@@ -126,15 +127,13 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
     rows.push_back({operation.str(), std::move(*origin), std::move(*where)});
     return success();
   };
-  ac::detail::AuthoredSiteTable table;
-  if (sites.first && failed(ac::detail::AuthoredSiteTable::read(
-                         unit.owner, sites.first, table, emitError)))
-    return failure();
-  if (sites.first) {
-    // The table is decoded once above; this loop only applies source-map policy
-    // to the rows it yields.
-    for (const ac::detail::AuthoredSiteRecord &record : table.records()) {
-            const ac::detail::AuthoredSite &site = record.site;
+  auto unitSource = provenance.sourceIndex(unit.owner);
+  if (!unitSource)
+    return emitError() << "final source map owner is absent from provenance";
+  for (const ac::ProvenanceSite &resolved : provenance.getSites()) {
+    if (resolved.source != *unitSource)
+      continue;
+            const ac::detail::AuthoredSite &site = resolved.authored;
             auto operation = site.operation.getValue();
             // Physical fault controls use the table for attribution. Public
             // source maps inventory authored declarations and effects.
@@ -156,7 +155,6 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
             }
             if (failed(append(operation, site.occurrence, site.location)))
               return failure();
-    }
   }
 
   LogicalResult result = success();
@@ -167,12 +165,9 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
       Attribute rawOccurrence = operation->getAttr("ac.origin");
       // Structured lowering gives instances and Rules verifier identities.
       // Publish their authored site when the source table records the anchor.
-      if (!rawOccurrence && sites.first &&
-          isa<ac::InstanceOp, ac::RuleOp>(operation)) {
+      if (!rawOccurrence && isa<ac::InstanceOp, ac::RuleOp>(operation)) {
         auto symbol = SymbolTable::getSymbolName(definition);
-        auto authored = sites.second.getAs<FlatSymbolRefAttr>(symbol);
-        if (!authored)
-          authored = FlatSymbolRefAttr::get(symbol);
+        auto authored = provenance.authoredDefinition(symbol);
         if (auto instance = dyn_cast<ac::InstanceOp>(operation);
             instance && placements.contains({authored, instance.getInstanceNameAttr()}))
           return;
@@ -416,6 +411,18 @@ FailureOr<SmallVector<FinalSourceMap>>
 emitFinalSourceMaps(ModuleOp package,
                     ArrayRef<FinalSourceMembership> membership,
                     ac::detail::EmitError emitError) {
+  auto provenance = ac::ProvenanceResolver::build(
+      package, {ac::ProvenanceStage::HWIR, {}}, emitError);
+  if (failed(provenance))
+    return failure();
+  return emitFinalSourceMaps(package, *provenance, membership, emitError);
+}
+
+FailureOr<SmallVector<FinalSourceMap>>
+emitFinalSourceMaps(ModuleOp package,
+                    const ac::ProvenanceResolver &provenance,
+                    ArrayRef<FinalSourceMembership> membership,
+                    ac::detail::EmitError emitError) {
   if (!package || failed(ac::verifyHardwarePackage(package)))
     return emitError() << "final source maps require verified hardware IR";
   auto units = ac::collectFinalSourceUnits(package, emitError);
@@ -424,23 +431,6 @@ emitFinalSourceMaps(ModuleOp package,
   llvm::DenseMap<Attribute, unsigned> unitIndices;
   for (auto [index, unit] : llvm::enumerate(*units))
     unitIndices.try_emplace(unit.owner, index);
-
-  llvm::DenseMap<Attribute, std::pair<ArrayAttr, DictionaryAttr>> sitesByOwner;
-  if (Attribute raw = package->getAttr(ac::detail::sourceSitesAttr)) {
-    auto records = dyn_cast<ArrayAttr>(raw);
-    if (!records)
-      return emitError() << "final source provenance requires an array";
-    for (Attribute record : records) {
-      auto fields = dyn_cast<ArrayAttr>(record);
-      if (!fields || fields.size() != 3 || !unitIndices.contains(fields[0]))
-        return emitError() << "final source provenance has an unknown owner";
-      auto table = dyn_cast<ArrayAttr>(fields[1]);
-      auto aliases = dyn_cast<DictionaryAttr>(fields[2]);
-      if (!table || !aliases || !sitesByOwner.try_emplace(
-                                   fields[0], std::make_pair(table, aliases)).second)
-        return emitError() << "invalid or duplicate final source provenance table";
-    }
-  }
 
   llvm::DenseMap<Attribute, SmallVector<std::string>> filesByOwner;
   for (const FinalSourceMembership &group : membership) {
@@ -467,7 +457,7 @@ emitFinalSourceMaps(ModuleOp package,
   std::set<std::string> paths;
   for (const ac::FinalSourceUnitView &unit : *units) {
     DictionaryAttr owner = unit.owner;
-    auto origins = collectOrigins(unit, sitesByOwner.lookup(owner), emitError);
+    auto origins = collectOrigins(unit, provenance, emitError);
     auto path = sourceMapPath(owner, emitError);
     if (failed(origins) || failed(path))
       return failure();

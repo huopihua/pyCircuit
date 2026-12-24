@@ -15,6 +15,10 @@
 namespace acir::ac::detail {
 
 inline constexpr llvm::StringLiteral sourceSitesAttr = "ac.source_sites";
+// Private, sidecar-restored ACIR identity-to-position table. It travels only
+// when debug identities are explicitly carried through GFIR lowering.
+inline constexpr llvm::StringLiteral debugOriginPositionsAttr =
+    "ac.debug_origin_positions";
 
 struct AuthoredSite {
   mlir::StringAttr operation;
@@ -88,15 +92,6 @@ inline constexpr mlir::StringLiteral gfirAuthoredSiteReferenceAttr = "source_sit
 // A control carrier's reference is a *different* site kind, not another spelling
 // of the source-site reference: it always resolves to an `ac.control` row.
 inline constexpr mlir::StringLiteral controlSiteReferenceAttr = "ac.control_site";
-
-inline mlir::DenseI32ArrayAttr
-authoredSiteReference(mlir::Operation *operation) {
-  if (auto reference = operation->getAttrOfType<mlir::DenseI32ArrayAttr>(
-          authoredSiteReferenceAttr))
-    return reference;
-  return operation->getAttrOfType<mlir::DenseI32ArrayAttr>(
-      gfirAuthoredSiteReferenceAttr);
-}
 
 // A SourceOwner is spelled `source_owner` on an `ac::ModuleOp` (and on the GFIR
 // operations lowered from one) and `ac.source_owner` on struct/enum
@@ -408,82 +403,6 @@ private:
   llvm::SmallVector<AuthoredSiteRecord> rows;
   std::map<std::array<int32_t, 3>, size_t> byReference;
 };
-
-// The verified authored span an operation carries, as a location. `ac.location`
-// is the authored form; `location` is the form a registered check keeps. The
-// span is validated first, so a malformed span falls through instead of becoming
-// a diagnostic location the exporter would have rejected.
-inline std::optional<mlir::Location>
-authoredSpanLocation(mlir::Operation *operation) {
-  auto span = operation->getAttrOfType<mlir::DictionaryAttr>("ac.location");
-  if (!span)
-    span = operation->getAttrOfType<mlir::DictionaryAttr>("location");
-  if (!span)
-    return std::nullopt;
-  if (mlir::failed(
-          verifySourceSpan(span, [&] { return operation->emitOpError(); })))
-    return std::nullopt;
-  auto path = span.getAs<mlir::StringAttr>("path");
-  auto get = [&](mlir::StringRef name) -> std::optional<uint64_t> {
-    if (auto value = span.getAs<mlir::IntegerAttr>(name))
-      return value.getValue().getZExtValue();
-    return std::nullopt;
-  };
-  auto line = get("line"), column = get("column");
-  auto endLine = get("end_line"), endColumn = get("end_column");
-  if (!path || !line || !column || !endLine || !endColumn)
-    return std::nullopt;
-  return mlir::FileLineColRange::get(path, *line, *column, *endLine, *endColumn);
-}
-
-// How far the position chain may descend. The consumers differ only in this
-// bundle, so the mechanism below is shared and a change cannot silently apply to
-// one producer and not the others.
-struct PositionPolicy {
-  // The authored operation a source-site reference must resolve to, computed by
-  // the caller that knows the carrier types.
-  mlir::StringRef expectedOperation = "";
-  // Consult the operation's explicit authored-site reference.
-  bool consultSourceSite = true;
-  // Consult a control carrier's reference, which resolves to an `ac.control` row.
-  bool consultControlSite = true;
-  // Descend to the verified `ac.location` span.
-  bool useAuthoredSpan = true;
-  // Descend to the operation's own location. The parsed artifact's coordinates
-  // are never a source position, so they yield no location.
-  bool useOperationLocation = true;
-};
-
-// The position one consumer may report, resolving in the order every producer
-// agrees on: explicit reference, an optional caller step, authored span, then
-// the operation's own reportable location. `between` lets a consumer insert its
-// own lookup (the fault metadata recovers an instance placement there) without
-// forking the chain.
-inline mlir::Location positionOf(
-    mlir::Operation *operation, mlir::ArrayAttr sites, mlir::Location artifact,
-    const PositionPolicy &policy,
-    llvm::function_ref<std::optional<mlir::Location>()> between = {}) {
-  auto *context = operation->getContext();
-  if (policy.consultSourceSite && !policy.expectedOperation.empty())
-    if (auto reference = authoredSiteReference(operation))
-      if (auto location = lookupAuthoredSiteLocation(
-              sites, reference, policy.expectedOperation))
-        return location;
-  if (policy.consultControlSite)
-    if (auto reference =
-            operation->getAttrOfType<mlir::DenseI32ArrayAttr>(controlSiteReferenceAttr))
-      if (auto location = lookupAuthoredSiteLocation(sites, reference, "ac.control"))
-        return location;
-  if (between)
-    if (auto location = between())
-      return *location;
-  if (policy.useAuthoredSpan)
-    if (auto location = authoredSpanLocation(operation))
-      return *location;
-  if (policy.useOperationLocation)
-    return reportableSourceLocation(operation->getLoc(), artifact);
-  return mlir::UnknownLoc::get(context);
-}
 
 } // namespace acir::ac::detail
 

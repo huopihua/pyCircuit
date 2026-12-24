@@ -34,30 +34,9 @@ void cppStringLiteral(raw_ostream &out, StringRef value) {
 }
 } // namespace
 
-Location sourceDiagnosticLocation(Operation *operation) {
-  auto package = operation->getParentOfType<ModuleOp>();
-  auto sites = package ? package->getAttrOfType<ArrayAttr>(
-                             ac::detail::sourceSitesAttr)
-                       : ArrayAttr();
-  // A parsed artifact gives every operation the artifact's own coordinates.
-  // Those name the IR text handed to us, not the Python source the author
-  // wrote, so neither a diagnostic nor a generated `#line` directive may carry
-  // them; the shared chain drops them. Without a package the operation's own
-  // location is all we have.
-  auto artifact = package ? package.getLoc() : operation->getLoc();
-  StringRef expected;
-  if (isa<ac::SourceObserveOp>(operation))
-    expected = "ac.observe";
-  else if (isa<ac::SourceExpectOp>(operation))
-    expected = "ac.expect";
-  ac::detail::PositionPolicy policy;
-  policy.expectedOperation = expected;
-  policy.useOperationLocation = true;
-  return ac::detail::positionOf(operation, sites, artifact, policy);
-}
-
-LogicalResult emitUnsupportedInstrumentation(Operation *operation) {
-  emitError(sourceDiagnosticLocation(operation))
+LogicalResult emitUnsupportedInstrumentation(Operation *operation,
+                                             Location location) {
+  emitError(location)
       << "'" << operation->getName().getStringRef()
       << "' op hardware instrumentation emission is not implemented";
   return failure();
@@ -66,8 +45,8 @@ LogicalResult emitUnsupportedInstrumentation(Operation *operation) {
 // The generated `#line` directive only names a file and a line; a column would
 // not change where a C++ compiler reports the diagnostic.
 static std::pair<StringAttr, unsigned>
-cppSourcePosition(Operation *operation) {
-  auto location = sourceDiagnosticLocation(operation);
+cppSourcePosition(const HardwareEmitContext &context, Operation *operation) {
+  auto location = context.sourceLocation(operation);
   if (auto range = dyn_cast<FileLineColRange>(location))
     return {range.getFilename(), range.getStartLine()};
   if (auto point = dyn_cast<FileLineColLoc>(location))
@@ -703,8 +682,10 @@ buildObservationPlan(HardwareEmitContext &context) {
 } // namespace
 HardwareEmitContext::HardwareEmitContext(ModuleOp package,
                                          ac::HardwareAnalysis &analysis,
-                                         bool physical)
-    : package(package), analysis(analysis), physical_(physical) {}
+                                         bool physical,
+                                         const ac::ProvenanceResolver *provenance)
+    : package(package), analysis(analysis), physical_(physical),
+      externalProvenance_(provenance), provenanceView_(provenance) {}
 LogicalResult HardwareEmitContext::prepare() { return prepareImpl(false); }
 LogicalResult HardwareEmitContext::prepareNativeChecks() {
   return prepareImpl(true);
@@ -759,8 +740,19 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
   sourceChecks_.reset();
   clockSources_.reset();
   names_.clear();
+  provenance_.reset();
+  provenanceView_ = externalProvenance_;
   if (!package)
     return failure();
+  if (!provenanceView_) {
+    auto provenance = ac::ProvenanceResolver::build(
+        package, {ac::ProvenanceStage::HWIR, {}},
+        [&] { return package.emitOpError(); });
+    if (failed(provenance))
+      return failure();
+    provenance_ = std::move(*provenance);
+    provenanceView_ = &*provenance_;
+  }
   // Building the plan includes full package verification. Retain that result
   // instead of verifying and expanding the same occurrence closure twice.
   auto inventory = physical_ ? ac::HardwareOccurrenceInventory::AllReachable
@@ -786,7 +778,7 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
     if ((allowSourceChecks || !isa<ac::SourceObserveOp>(op)) &&
         (allowSourceChecks || !isa<ac::SourceExpectOp>(op)))
       return WalkResult::advance();
-    (void)emitUnsupportedInstrumentation(op);
+    (void)emitUnsupportedInstrumentation(op, diagnosticLocation(op));
     return WalkResult::interrupt();
   });
   if (unsupported.wasInterrupted())
@@ -1192,6 +1184,22 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
   }
   sourceChecks_ = std::move(*checks);
   return success();
+}
+Location HardwareEmitContext::sourceLocation(Operation *operation) const {
+  assert(provenanceView_ && "emission context must be prepared");
+  auto resolved = provenanceView_->position(
+      operation, ac::ProvenancePositionPolicy::Display);
+  if (!resolved.location)
+    return UnknownLoc::get(operation->getContext());
+  return resolved.location;
+}
+Location HardwareEmitContext::diagnosticLocation(Operation *operation) const {
+  assert(provenanceView_ && "emission context must be prepared");
+  auto resolved = provenanceView_->position(
+      operation, ac::ProvenancePositionPolicy::Diagnostic);
+  if (!resolved.location)
+    return UnknownLoc::get(operation->getContext());
+  return resolved.location;
 }
 const EmitNames &HardwareEmitContext::names(Operation *definition) const {
   return names_.find(definition)->second;
@@ -2293,10 +2301,10 @@ observationPayloadWidth(HardwareEmitContext &context,
   if (failed(width))
     return failure();
   if (*width == 0 || *width > std::numeric_limits<std::uint32_t>::max())
-    return emitError(sourceDiagnosticLocation(observe))
+    return emitError(context.diagnosticLocation(observe))
            << "observation payload width exceeds Runtime capacity";
   if (occurrence.site.gauge && *width > 64)
-    return emitError(sourceDiagnosticLocation(observe))
+    return emitError(context.diagnosticLocation(observe))
            << "numeric report requires at most 64 bits";
   return *width;
 }
@@ -2402,7 +2410,7 @@ cppObservationStaging(HardwareEmitContext &context, ac::ModuleOp definition,
   // `ObservationDescriptor` and therefore its own globally unique ordinal.
   for (auto [index, site] : llvm::enumerate(sites->second)) {
     auto observe = cast<ac::SourceObserveOp>(site.op);
-    auto [sourceFile, sourceLine] = cppSourcePosition(observe);
+    auto [sourceFile, sourceLine] = cppSourcePosition(context, observe);
     auto path = value(observe.getPath());
     if (failed(path))
       return failure();
@@ -2418,7 +2426,7 @@ cppObservationStaging(HardwareEmitContext &context, ac::ModuleOp definition,
       return failure();
     uint64_t width = *resolvedWidth;
     if (site.gauge && width > 64)
-      return emitError(sourceDiagnosticLocation(observe))
+      return emitError(context.diagnosticLocation(observe))
              << "numeric report requires at most 64 bits";
     auto payload = context.cppType(observed.getType(), bindings, observe);
     if (failed(payload))

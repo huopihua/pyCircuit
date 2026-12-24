@@ -6,6 +6,10 @@
 
 #include <string>
 
+namespace acir::ac {
+class ProvenanceResolver;
+}
+
 namespace acir::compiler {
 
 // Native files emitted for one final SourceOwner. Empty generatedFiles is
@@ -26,6 +30,11 @@ struct FinalSourceMap {
 // from the selected native emitter, never from generated text or filenames.
 mlir::FailureOr<llvm::SmallVector<FinalSourceMap>>
 emitFinalSourceMaps(mlir::ModuleOp package,
+                    llvm::ArrayRef<FinalSourceMembership> membership,
+                    ac::detail::EmitError emitError);
+mlir::FailureOr<llvm::SmallVector<FinalSourceMap>>
+emitFinalSourceMaps(mlir::ModuleOp package,
+                    const ac::ProvenanceResolver &provenance,
                     llvm::ArrayRef<FinalSourceMembership> membership,
                     ac::detail::EmitError emitError);
 

@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+namespace acir::ac {
+class ProvenanceResolver;
+}
 namespace acir::compiler {
 struct FinalVerilogSourceGroup {
   mlir::DictionaryAttr sourceOwner;
@@ -19,7 +22,8 @@ struct FinalVerilogSourceParts {
 };
 mlir::FailureOr<FinalVerilogSourceParts>
 emitVerilogSourceParts(mlir::ModuleOp package, ac::HardwareAnalysis &analysis,
-                       bool physical = false);
+                       bool physical = false,
+                       const ac::ProvenanceResolver *provenance = nullptr);
 mlir::LogicalResult emitVerilog(mlir::ModuleOp package,
                                 ac::HardwareAnalysis &analysis,
                                 llvm::raw_ostream &out, bool physical = false);

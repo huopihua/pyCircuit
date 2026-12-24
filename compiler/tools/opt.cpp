@@ -1,4 +1,5 @@
 #include "Compiler/DebugInfo.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
@@ -11,6 +12,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
@@ -79,6 +81,34 @@ public:
           {builder.getNamedAttr("package", builder.getStringAttr(*packageName)),
            builder.getNamedAttr("path", builder.getStringAttr(*path))}));
     }
+    auto originPositions = object->getArray("origin_positions");
+    if (!originPositions || originPositions->size() != owners.size())
+      return fail("GFIR debug origin positions do not match sources");
+    SmallVector<Attribute> positionGroups;
+    for (const auto &rawGroup : *originPositions) {
+      auto group = rawGroup.getAsArray();
+      if (!group)
+        return fail("GFIR debug origin position group is invalid");
+      SmallVector<Attribute> positions;
+      for (const auto &rawPosition : *group) {
+        auto position = rawPosition.getAsObject();
+        auto operation = position ? position->getInteger("i") : std::nullopt;
+        auto spelling = position ? position->getString("ml") : std::nullopt;
+        auto location = spelling
+                            ? dyn_cast_or_null<LocationAttr>(
+                                  parseAttribute(*spelling, package.getContext()))
+                            : LocationAttr();
+        if (!operation || *operation < 0 || !location)
+          return fail("GFIR debug origin position is invalid");
+        positions.push_back(builder.getDictionaryAttr(
+            {builder.getNamedAttr("operation_id",
+                                  builder.getI64IntegerAttr(*operation)),
+             builder.getNamedAttr("location", location)}));
+      }
+      positionGroups.push_back(builder.getArrayAttr(positions));
+    }
+    package->setAttr(acir::ac::detail::debugOriginPositionsAttr,
+                     builder.getArrayAttr(positionGroups));
     SmallVector<const llvm::json::Object *> operations;
     for (const auto &raw : *records) {
       auto record = raw.getAsObject();

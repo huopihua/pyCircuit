@@ -6,6 +6,11 @@
 #include <vector>
 namespace acir::compiler {
 class HardwareEmitContext;
+}
+namespace acir::ac {
+class ProvenanceResolver;
+}
+namespace acir::compiler {
 
 struct FinalCppSourceGroup {
   mlir::DictionaryAttr sourceOwner;
@@ -32,7 +37,8 @@ void addCppSystemDriver(FinalCppSourceParts &parts, llvm::StringRef clock,
                         bool resetIfOne,
                         llvm::ArrayRef<std::string> sampledInputs = {});
 mlir::FailureOr<FinalCppSourceParts> emitCppSourceParts(
-    mlir::ModuleOp package, ac::HardwareAnalysis &analysis);
+    mlir::ModuleOp package, ac::HardwareAnalysis &analysis,
+    const ac::ProvenanceResolver *provenance = nullptr);
 mlir::LogicalResult emitCpp(mlir::ModuleOp package,
     ac::HardwareAnalysis &analysis, llvm::raw_ostream &out);
 } // namespace acir::compiler

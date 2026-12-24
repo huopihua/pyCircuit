@@ -1195,8 +1195,9 @@ LogicalResult emitWrapper(HardwareEmitContext &context, ac::ModuleOp root,
 } // namespace
 FailureOr<FinalVerilogSourceParts>
 emitVerilogSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis,
-                       bool physical) {
-  HardwareEmitContext context(package, analysis, physical);
+                       bool physical,
+                       const ac::ProvenanceResolver *provenance) {
+  HardwareEmitContext context(package, analysis, physical, provenance);
   const bool system = context.isSystem();
   if (failed(context.prepareNativeChecks()))
     return failure();
@@ -1228,7 +1229,7 @@ emitVerilogSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis,
     if (!isa<ac::SourceObserveOp>(op) || system ||
         !reachable.contains(op->getParentOfType<ac::ModuleOp>()))
       return WalkResult::advance();
-    (void)emitUnsupportedInstrumentation(op);
+    (void)emitUnsupportedInstrumentation(op, context.diagnosticLocation(op));
     return WalkResult::interrupt();
   });
   if (unsupported.wasInterrupted())

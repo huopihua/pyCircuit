@@ -26,6 +26,21 @@ FailureOr<std::string> jsonLiteral(Attribute value, Operation *site) {
     return failure();
   return viewLiteral(*converted);
 }
+FailureOr<std::string>
+faultLocation(HardwareEmitContext &context, ac::SourceExpectOp expect,
+              DictionaryAttr frozen) {
+  auto position = context.provenance().position(
+      expect, ac::ProvenancePositionPolicy::RuntimeFault);
+  DictionaryAttr resolved = position.span;
+  if (!resolved && position.location)
+    resolved = ac::detail::authoredSiteSpan(position.location);
+  if (!resolved)
+    resolved = frozen;
+  if (resolved != frozen)
+    return expect.emitOpError()
+           << "runtime fault location disagrees with the source check plan";
+  return jsonLiteral(resolved, expect);
+}
 bool resetSnapshot(const HardwareEmitContext &context,
                    ac::ModuleOp definition) {
   auto domain = definition->getAttrOfType<DictionaryAttr>("ac.domain_inputs");
@@ -422,7 +437,8 @@ LogicalResult emitCppRootCheckValidator(HardwareEmitContext &context,
     if (!authored)
       return context.package.emitOpError()
              << "native sampling occurrence has no authored check";
-    auto location = jsonLiteral(authored->location, authored->expect);
+    auto location =
+        faultLocation(context, authored->expect, authored->location);
     auto id = jsonLiteral(authored->checkID, authored->expect);
     if (failed(location) || failed(id))
       return failure();
@@ -450,7 +466,8 @@ LogicalResult emitCppRootCheckValidator(HardwareEmitContext &context,
       auto local = localIndex(context, check.bindingIndex);
       if (failed(owner) || failed(local))
         return failure();
-      auto location = jsonLiteral(binding.location, binding.expect);
+      auto location =
+          faultLocation(context, binding.expect, binding.location);
       auto id = jsonLiteral(binding.checkID, binding.expect);
       if (failed(location) || failed(id))
         return failure();

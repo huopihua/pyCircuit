@@ -6,6 +6,7 @@
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
+#include "Dialect/ACIR/ProvenanceResolver.h"
 #include "Compiler/DebugInfo.h"
 #include "Compiler/FinalVerilogSourceParts.h"
 #include "mlir/IR/Diagnostics.h"
@@ -324,9 +325,14 @@ int main(int argc, char **argv) {
   acir::ac::HardwareAnalysis analysis(*package);
   if (failed(analysis.verify()))
     return 1;
+  auto provenance = acir::ac::ProvenanceResolver::build(
+      *package, {acir::ac::ProvenanceStage::HWIR, {}}, emitError);
+  if (failed(provenance))
+    return 1;
   std::optional<std::string> debugInfo;
   if (!emitDebugInfo.empty()) {
-    auto collected = acir::compiler::collectHWIRDebug(*package, emitError);
+    auto collected =
+        acir::compiler::collectHWIRDebug(*package, *provenance, emitError);
     if (failed(collected))
       return 1;
     debugInfo = std::move(*collected);
@@ -446,7 +452,8 @@ int main(int argc, char **argv) {
     memberships.push_back({unit.owner, {}});
   }
   if (target == "cpp") {
-    auto parts = acir::compiler::emitCppSourceParts(*package, analysis);
+    auto parts =
+        acir::compiler::emitCppSourceParts(*package, analysis, &*provenance);
     if (failed(parts))
       return 1;
     llvm::json::Array groups;
@@ -487,7 +494,8 @@ int main(int argc, char **argv) {
     result["source_groups"] = std::move(groups);
   } else {
     auto parts =
-        acir::compiler::emitVerilogSourceParts(*package, analysis, physical);
+        acir::compiler::emitVerilogSourceParts(*package, analysis, physical,
+                                               &*provenance);
     if (failed(parts))
       return 1;
     llvm::json::Array groups, standard;
@@ -521,7 +529,8 @@ int main(int argc, char **argv) {
     result["port_availability"] = std::move(*ports);
   }
   auto maps =
-      acir::compiler::emitFinalSourceMaps(*package, memberships, emitError);
+      acir::compiler::emitFinalSourceMaps(*package, *provenance, memberships,
+                                          emitError);
   if (failed(maps))
     return 1;
   llvm::json::Array rows;

@@ -6,6 +6,7 @@
 #include "LowerStructuredInputs.h"
 #include "Dialect/ACIR/HardwareSourceCheckPreflight.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
@@ -653,6 +654,10 @@ materializeStructuredHardware(mlir::ModuleOp package,
     candidate->getOperation()->setAttr("ac.source_units", inventory);
   if (Attribute sites = package->getAttr("ac.source_sites"))
     candidate->getOperation()->setAttr("ac.source_sites", sites);
+  if (Attribute positions =
+          package->getAttr(ac::detail::debugOriginPositionsAttr))
+    candidate->getOperation()->setAttr(ac::detail::debugOriginPositionsAttr,
+                                       positions);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
     if (isa<ac::StructOp, ac::EnumOp, ac::ModuleImportOp>(operation)) {

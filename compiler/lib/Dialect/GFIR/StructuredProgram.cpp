@@ -2,6 +2,7 @@
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareValueAvailability.h"
 #include "Dialect/ACIR/HardwareValueProofs.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
@@ -2246,7 +2247,8 @@ FailureOr<StructuredProgram> Analyzer::run() {
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
                                         "gfir.execution_model", "gfir.execution_selection",
                                         "ac.source_units", "ac.source_sites",
-                                        "ac.debug_sha256"})))
+                                        "ac.debug_sha256",
+                                        ac::detail::debugOriginPositionsAttr})))
     return failure();
   if (Attribute raw = package->getAttr("ac.debug_sha256")) {
     auto digest = dyn_cast<StringAttr>(raw);

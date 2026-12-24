@@ -505,18 +505,21 @@ mlir::LogicalResult runStructuredLink(const Options &options,
       auto input = llvm::MemoryBuffer::getFile(options.debugInputs[i]);
       auto owner = (*ownedBodies.back())
                        ->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+      mlir::ArrayAttr operationPositions;
       auto operationCount =
           input && owner
               ? acir::compiler::validateSourceACIRDebugAgainstUnit(
                     (*input)->getBuffer(), *ownedBodies.back(), owner,
-                    [&] { return (*ownedBodies.back()).emitOpError(); })
+                    [&] { return (*ownedBodies.back()).emitOpError(); },
+                    &operationPositions)
               : mlir::FailureOr<uint64_t>(mlir::failure());
       if (mlir::failed(operationCount)) {
         llvm::errs() << "error: ACIR debug input does not match body '"
                      << options.bodies[i] << "'\n";
         return mlir::failure();
       }
-      acirDebugIdentities.push_back({owner, *operationCount});
+      acirDebugIdentities.push_back(
+          {owner, *operationCount, operationPositions});
     }
     units.push_back({*ownedBodies.back(), *ownedHeaders.back()});
   }

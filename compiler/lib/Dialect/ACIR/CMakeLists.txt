@@ -14,6 +14,7 @@ add_acir_library(ACIRCore SOURCES
   SourceAttributeContracts.cpp
   SourceSyntaxSiteContracts.cpp
   SourceValueSemantics.cpp
+  ProvenanceResolver.cpp
   "${PYCIRCUIT_SOURCE_DIR}/lib/IR/StateDeclarationContracts.cpp"
   "${PYCIRCUIT_SOURCE_DIR}/lib/Compiler/SourceIdentifier.cpp"
 )

@@ -9,6 +9,10 @@
 #include <cstdint>
 #include <string>
 
+namespace acir::ac {
+class ProvenanceResolver;
+}
+
 namespace acir::compiler {
 
 // One validated ACIR sidecar: its source owner and the exclusive upper bound of
@@ -16,6 +20,11 @@ namespace acir::compiler {
 struct SourceACIRDebugIdentityRange {
   mlir::DictionaryAttr owner;
   uint64_t operationCount;
+  // Sparse, operation-ID ordered authored positions decoded while the ACIR
+  // sidecar is already being validated. Link uses these rows to publish one
+  // compact GFIR carry table instead of copying a location onto every derived
+  // operation.
+  mlir::ArrayAttr operationPositions;
 };
 
 // Canonical private GFIR provenance order: source owner first, then the ACIR
@@ -50,6 +59,10 @@ collectGFIRDebug(mlir::ModuleOp package,
 // of the same final design must produce identical canonical bytes.
 mlir::FailureOr<std::string> collectHWIRDebug(mlir::ModuleOp package,
                                               ac::detail::EmitError emitError);
+mlir::FailureOr<std::string>
+collectHWIRDebug(mlir::ModuleOp package,
+                 const ac::ProvenanceResolver &provenance,
+                 ac::detail::EmitError emitError);
 
 // Standalone canonical-schema check of a debug document. It cannot see the IR,
 // so it validates shape, ordering, identifiers and byte-for-byte canonical form
@@ -65,7 +78,8 @@ mlir::LogicalResult validateDebugInfoText(llvm::StringRef text,
 mlir::FailureOr<uint64_t>
 validateSourceACIRDebugAgainstUnit(llvm::StringRef text, mlir::ModuleOp unit,
                                    mlir::DictionaryAttr sourceOwner,
-                                   ac::detail::EmitError emitError);
+                                   ac::detail::EmitError emitError,
+                                   mlir::ArrayAttr *operationPositions = nullptr);
 
 // Bind a canonical GFIR sidecar to the published package whose final pre-order
 // operation inventory it describes. Provenance payloads remain sidecar-only;

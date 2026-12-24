@@ -462,7 +462,13 @@ def _link_structured(
             owner = _native_verify.verify_structured_program_owner(program)
             if target == "final":
                 return _publish_structured_final(
-                    program, scratch, destination, owner, replace=replace, locks=locks
+                    program,
+                    scratch,
+                    destination,
+                    owner,
+                    replace=replace,
+                    locks=locks,
+                    carry_debug_identities=emit_debug_info,
                 )
 
             def build(stage: Path) -> None:

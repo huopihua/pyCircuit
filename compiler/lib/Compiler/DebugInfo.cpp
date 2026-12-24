@@ -3,6 +3,7 @@
 #include "ArtifactDigest.h"
 
 #include "Dialect/ACIR/SourceProvenance.h"
+#include "Dialect/ACIR/ProvenanceResolver.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -74,6 +75,10 @@ struct AuthoredRow {
   std::optional<std::string> anchor;
   std::array<int32_t, 3> reference{};
 };
+struct OriginPositionRow {
+  uint32_t operation;
+  std::string location;
+};
 struct Document {
   std::string stage;
   SmallVector<SourceRow> sources;
@@ -81,6 +86,7 @@ struct Document {
   SmallVector<StaticRow> statics;
   SmallVector<AuthoredRow> authored;
   std::map<std::array<int32_t, 3>, uint32_t> authoredReferences;
+  SmallVector<SmallVector<OriginPositionRow>> originPositions;
 };
 
 bool byteLess(StringRef lhs, StringRef rhs) {
@@ -307,9 +313,9 @@ bool belongsToSource(Location location, ArrayRef<SourceRow> sources) {
   });
 }
 
-FailureOr<SmallVector<SourceRow>> sources(ModuleOp module,
-                                          std::optional<DictionaryAttr> one,
-                                          ac::detail::EmitError error) {
+FailureOr<SmallVector<SourceRow>>
+sources(const ac::ProvenanceResolver &provenance,
+        ac::detail::EmitError error) {
   SmallVector<SourceRow> result;
   auto append = [&](DictionaryAttr owner) -> LogicalResult {
     if (failed(ac::detail::verifySourceOwner(owner, error)))
@@ -318,17 +324,9 @@ FailureOr<SmallVector<SourceRow>> sources(ModuleOp module,
                       owner.getAs<StringAttr>("path").getValue().str()});
     return success();
   };
-  if (one) {
-    if (failed(append(*one)))
+  for (const auto &source : provenance.getSources())
+    if (failed(append(source.owner)))
       return failure();
-  } else {
-    auto inventory = module->getAttrOfType<ArrayAttr>("ac.source_units");
-    if (!inventory || inventory.empty())
-      return error() << "debug requires ac.source_units";
-    for (Attribute raw : inventory)
-      if (failed(append(dyn_cast<DictionaryAttr>(raw))))
-        return failure();
-  }
   for (size_t i = 1; i < result.size(); ++i)
     if (!byteLess(result[i - 1].package, result[i].package) &&
         (result[i - 1].package != result[i].package ||
@@ -352,83 +350,25 @@ std::optional<uint32_t> sourceIndex(DictionaryAttr owner,
 }
 
 FailureOr<SmallVector<AuthoredRow>>
-authoredRows(ModuleOp module, ArrayRef<SourceRow> sourceRows,
-             std::optional<DictionaryAttr> singleOwner,
+authoredRows(const ac::ProvenanceResolver &provenance,
              std::map<std::array<int32_t, 3>, uint32_t> &references,
              ac::detail::EmitError error) {
   SmallVector<AuthoredRow> rows;
-  Attribute rawRecords = module->getAttr(ac::detail::sourceSitesAttr);
-  if (!rawRecords)
-    return rows;
-  auto records = dyn_cast<ArrayAttr>(rawRecords);
-  if (!records)
-    return error() << "debug ac.source_sites must be an array";
-  if (singleOwner) {
-    for (auto [groupIndex, group] : llvm::enumerate(records)) {
-      uint32_t rowIndex = 0;
-      if (failed(ac::detail::readAuthoredSites(
-              *singleOwner, ArrayAttr::get(module.getContext(), {group}),
-              [&](ac::detail::AuthoredSite site) -> LogicalResult {
-                auto origin = occurrenceJSON(site.occurrence, error);
-                auto span = spanJSON(
-                    ac::detail::authoredSiteSpan(site.location), error);
-                if (failed(origin) || failed(span))
-                  return failure();
-                rows.push_back({0,
-                                0,
-                                site.operation.getValue().str(),
-                                *origin,
-                                *span,
-                                site.anchor ? std::optional<std::string>(
-                                                  site.anchor.getValue().str())
-                                            : std::nullopt,
-                                {0, static_cast<int32_t>(groupIndex),
-                                 static_cast<int32_t>(rowIndex++)}});
-                return success();
-              },
-              error)))
-        return failure();
-    }
-  } else {
-    for (auto [fileIndex, raw] : llvm::enumerate(records)) {
-      auto record = dyn_cast<ArrayAttr>(raw);
-      auto owner = record && record.size() == 3
-                       ? dyn_cast<DictionaryAttr>(record[0])
-                       : DictionaryAttr();
-      auto groups = record && record.size() == 3
-                        ? dyn_cast<ArrayAttr>(record[1])
-                        : ArrayAttr();
-      auto source = sourceIndex(owner, sourceRows);
-      if (!owner || !groups || !source)
-        return error() << "debug authored site has an unknown owner";
-      for (auto [groupIndex, group] : llvm::enumerate(groups)) {
-        uint32_t rowIndex = 0;
-        if (failed(ac::detail::readAuthoredSites(
-                owner, ArrayAttr::get(module.getContext(), {group}),
-                [&](ac::detail::AuthoredSite site) -> LogicalResult {
-                  auto origin = occurrenceJSON(site.occurrence, error);
-                  auto span = spanJSON(
-                      ac::detail::authoredSiteSpan(site.location), error);
-                  if (failed(origin) || failed(span))
-                    return failure();
-                  rows.push_back({0,
-                                  *source,
-                                  site.operation.getValue().str(),
-                                  *origin,
-                                  *span,
-                                  site.anchor
-                                      ? std::optional<std::string>(
-                                            site.anchor.getValue().str())
-                                      : std::nullopt,
-                                  {static_cast<int32_t>(fileIndex),
-                                   static_cast<int32_t>(groupIndex),
-                                   static_cast<int32_t>(rowIndex++)}});
-                  return success();
-                },
-                error)))
-          return failure();
-      }
-    }
+  for (const auto &site : provenance.getSites()) {
+    auto origin = occurrenceJSON(site.authored.occurrence, error);
+    auto span = spanJSON(site.span, error);
+    if (failed(origin) || failed(span))
+      return failure();
+    rows.push_back({0,
+                    site.source,
+                    site.authored.operation.getValue().str(),
+                    *origin,
+                    *span,
+                    site.authored.anchor
+                        ? std::optional<std::string>(
+                              site.authored.anchor.getValue().str())
+                        : std::nullopt,
+                    site.reference});
   }
   auto compare = [](const AuthoredRow &a, const AuthoredRow &b) {
     if (a.source != b.source)
@@ -611,7 +551,7 @@ LogicalResult collectStaticExpressions(Operation *operation,
 // Every published provenance document declares its generation. The field is
 // required: a reader must never have to infer the format from which keys happen
 // to be present, and an unversioned file is a pre-versioning artifact.
-constexpr int64_t debugSchemaVersion = 1;
+constexpr int64_t debugSchemaVersion = 2;
 constexpr llvm::StringLiteral debugKeyLegend =
     "{\"an\":\"anchor\",\"ao\":\"acir_origins\",\"asr\":\"authored_site_ref\","
     "\"i\":\"operation_id\",\"id\":\"authored_site_id\",\"k\":\"record_kind\","
@@ -622,7 +562,25 @@ std::string serialize(const Document &doc) {
   std::string text;
   llvm::raw_string_ostream out(text);
   out << "{\"keys\":" << debugKeyLegend
-      << ",\"kind\":\"pycircuit-debug-info\",\"records\":[";
+      << ",\"kind\":\"pycircuit-debug-info\"";
+  if (!doc.originPositions.empty()) {
+    out << ",\"origin_positions\":[";
+    for (auto [source, positions] : llvm::enumerate(doc.originPositions)) {
+      if (source)
+        out << ',';
+      out << '[';
+      for (auto [index, position] : llvm::enumerate(positions)) {
+        if (index)
+          out << ',';
+        out << "{\"i\":" << position.operation << ",\"ml\":";
+        stringJSON(out, position.location);
+        out << '}';
+      }
+      out << ']';
+    }
+    out << ']';
+  }
+  out << ",\"records\":[";
   bool first = true;
   auto comma = [&] {
     if (!first)
@@ -722,20 +680,34 @@ FailureOr<Document> collect(
     ModuleOp module, StringRef stage, std::optional<DictionaryAttr> owner,
     ArrayRef<SourceACIRDebugIdentityRange> acirIdentities,
     llvm::function_ref<bool(Operation *, StringRef)> gfirSiteMatches,
-    ac::detail::EmitError error) {
+    ac::detail::EmitError error,
+    const ac::ProvenanceResolver *sharedProvenance = nullptr) {
   Document doc;
   doc.stage = stage.str();
-  auto sourceRows = sources(module, owner, error);
+  ac::ProvenanceBuildOptions options;
+  options.stage = stage == "acir"   ? ac::ProvenanceStage::SourceACIR
+                  : stage == "gfir" ? ac::ProvenanceStage::GFIR
+                                     : ac::ProvenanceStage::HWIR;
+  options.sourceACIROwner = owner.value_or(DictionaryAttr());
+  std::optional<ac::ProvenanceResolver> ownedProvenance;
+  if (!sharedProvenance) {
+    auto provenance = ac::ProvenanceResolver::build(module, options, error);
+    if (failed(provenance))
+      return failure();
+    ownedProvenance = std::move(*provenance);
+    sharedProvenance = &*ownedProvenance;
+  }
+  auto sourceRows = sources(*sharedProvenance, error);
   if (failed(sourceRows))
     return failure();
   doc.sources = std::move(*sourceRows);
-  auto authored =
-      authoredRows(module, doc.sources, owner, doc.authoredReferences, error);
+  auto authored = authoredRows(*sharedProvenance, doc.authoredReferences, error);
   if (failed(authored))
     return failure();
   doc.authored = std::move(*authored);
   SmallVector<std::optional<uint64_t>> acirOperationCounts(doc.sources.size());
   if (stage == "gfir") {
+    doc.originPositions.resize(doc.sources.size());
     for (const auto &identity : acirIdentities) {
       if (failed(ac::detail::verifySourceOwner(identity.owner, error)))
         return failure();
@@ -744,6 +716,27 @@ FailureOr<Document> collect(
         return error()
                << "GFIR debug ACIR identity inventory does not match sources";
       acirOperationCounts[*source] = identity.operationCount;
+      if (!identity.operationPositions)
+        continue;
+      for (Attribute rawPosition : identity.operationPositions) {
+        auto position = dyn_cast<DictionaryAttr>(rawPosition);
+        auto operation = position
+                             ? position.getAs<IntegerAttr>("operation_id")
+                             : IntegerAttr();
+        auto location = position ? position.getAs<LocationAttr>("location")
+                                 : LocationAttr();
+        auto id = unsignedValue(operation, "ACIR origin position operation ID",
+                                error);
+        if (!position || position.size() != 2 || failed(id) ||
+            *id >= identity.operationCount || *id > UINT32_MAX || !location)
+          return failure();
+        std::string spelling;
+        llvm::raw_string_ostream output(spelling);
+        location.print(output);
+        output.flush();
+        doc.originPositions[*source].push_back(
+            {static_cast<uint32_t>(*id), std::move(spelling)});
+      }
     }
     if (llvm::any_of(acirOperationCounts,
                      [](const auto &count) { return !count; }))
@@ -1257,6 +1250,25 @@ FailureOr<std::string> detail::collectGFIRDebugWithMatcher(
 }
 FailureOr<std::string> collectHWIRDebug(ModuleOp package,
                                         ac::detail::EmitError error) {
+  if (auto stage = package->getAttrOfType<StringAttr>("ac.stage");
+      stage && stage.getValue() == "final") {
+    Attribute sites = package->getAttr(ac::detail::sourceSitesAttr);
+    if (!sites)
+      return error() << "final HWIR debug requires ac.source_sites";
+    if (!isa<ArrayAttr>(sites))
+      return error()
+             << "final HWIR debug requires ac.source_sites to be an array";
+  }
+  auto provenance = ac::ProvenanceResolver::build(
+      package, {ac::ProvenanceStage::HWIR, {}}, error);
+  if (failed(provenance))
+    return failure();
+  return collectHWIRDebug(package, *provenance, error);
+}
+
+FailureOr<std::string>
+collectHWIRDebug(ModuleOp package, const ac::ProvenanceResolver &provenance,
+                 ac::detail::EmitError error) {
   // A final artifact always records the authored site table; losing it would
   // silently publish an empty inventory instead of the provenance the design
   // actually has. Unit-level test packages carry no stage and stay exempt.
@@ -1277,7 +1289,8 @@ FailureOr<std::string> collectHWIRDebug(ModuleOp package,
     if (!isa<ArrayAttr>(sites))
       return error() << "final HWIR debug requires ac.source_sites to be an array";
   }
-  auto doc = collect(package, "hwir", std::nullopt, {}, {}, error);
+  auto doc = collect(package, "hwir", std::nullopt, {}, {}, error,
+                     &provenance);
   if (failed(doc))
     return failure();
   return serialize(*doc);
@@ -1300,6 +1313,7 @@ validateDebugInfoValue(StringRef text, const llvm::json::Value *parsed,
   auto stage = object ? object->getString("stage") : std::nullopt;
   auto sourcesValue = object ? object->getArray("sources") : nullptr;
   auto records = object ? object->getArray("records") : nullptr;
+  auto originPositions = object ? object->getArray("origin_positions") : nullptr;
   // Version problems get their own diagnostics: `version` exists so a reader
   // never has to guess the generation from which keys happen to be present, and
   // that only pays off if a rejected generation says so.
@@ -1316,7 +1330,10 @@ validateDebugInfoValue(StringRef text, const llvm::json::Value *parsed,
                    << " is not supported by this toolchain (expected "
                    << debugSchemaVersion << ")";
   }
-  if (!object || object->size() != 6 || kind != "pycircuit-debug-info" ||
+  if (!object ||
+      (stage == "gfir" ? object->size() != 7 || !originPositions
+                       : object->size() != 6 || originPositions) ||
+      kind != "pycircuit-debug-info" ||
       !stage || (*stage != "acir" && *stage != "gfir" && *stage != "hwir") ||
       !sourcesValue || sourcesValue->empty() || !records)
     return error() << "debug info has an invalid top-level schema";
@@ -1359,6 +1376,39 @@ validateDebugInfoValue(StringRef text, const llvm::json::Value *parsed,
     if (previousSource && !sourceLess(*previousSource, current))
       return error() << "debug sources are not sorted and unique";
     previousSource = std::move(current);
+  }
+  if (originPositions) {
+    if (*stage != "gfir" || originPositions->size() != sourcesValue->size())
+      return error() << "debug origin positions do not match sources";
+    for (const auto &rawGroup : *originPositions) {
+      auto group = rawGroup.getAsArray();
+      if (!group)
+        return error() << "debug origin position group must be an array";
+      std::optional<uint64_t> previous;
+      for (const auto &rawPosition : *group) {
+        auto position = rawPosition.getAsObject();
+        if (!position || !exactFields(*position, {"i", "ml"}))
+          return error() << "debug origin position is invalid";
+        auto operation = jsonU64(position->get("i"),
+                                 "origin position operation_id", error);
+        auto spelling = position->getString("ml");
+        auto location = spelling
+                            ? dyn_cast_or_null<LocationAttr>(
+                                  parseAttribute(*spelling, &context))
+                            : LocationAttr();
+        if (failed(operation) || *operation > UINT32_MAX ||
+            (previous && *previous >= *operation) || !location ||
+            !isa<FileLineColLoc, FileLineColRange>(location))
+          return error() << "debug origin position is invalid";
+        std::string canonical;
+        llvm::raw_string_ostream output(canonical);
+        location.print(output);
+        output.flush();
+        if (canonical != *spelling)
+          return error() << "debug origin position is not canonical";
+        previous = *operation;
+      }
+    }
   }
   uint64_t nextOperation = 0, nextAuthored = 0;
   int group = 0;
@@ -1578,7 +1628,8 @@ LogicalResult validateDebugInfoText(StringRef text, MLIRContext &context,
 FailureOr<uint64_t>
 validateSourceACIRDebugAgainstUnit(StringRef text, ModuleOp unit,
                                    DictionaryAttr sourceOwner,
-                                   ac::detail::EmitError error) {
+                                   ac::detail::EmitError error,
+                                   ArrayAttr *operationPositions) {
   auto parsed = llvm::json::parse(text);
   if (failed(validateDebugInfoValue(text, parsed ? &*parsed : nullptr,
                                     *unit.getContext(), error, "acir")))
@@ -1604,6 +1655,31 @@ validateSourceACIRDebugAgainstUnit(StringRef text, ModuleOp unit,
     auto record = raw.getAsObject();
     if (record && record->getString("k") == "operation")
       operations.push_back(record);
+  }
+  SmallVector<Attribute> positions;
+  if (operationPositions) {
+    Builder builder(unit.getContext());
+    for (auto [id, record] : llvm::enumerate(operations)) {
+      auto spelling = record->getString("ml");
+      if (!spelling)
+        continue;
+      auto location = dyn_cast_or_null<LocationAttr>(
+          parseAttribute(*spelling, unit.getContext()));
+      if (!location)
+        return error() << "ACIR debug operation position is invalid";
+      StringAttr filename;
+      if (auto range = dyn_cast<FileLineColRange>(location))
+        filename = range.getFilename();
+      else if (auto point = dyn_cast<FileLineColLoc>(location))
+        filename = point.getFilename();
+      if (!filename || filename.getValue() !=
+                           sourceOwner.getAs<StringAttr>("path").getValue())
+        continue;
+      positions.push_back(builder.getDictionaryAttr(
+          {builder.getNamedAttr("operation_id", builder.getI64IntegerAttr(id)),
+           builder.getNamedAttr("location", location)}));
+    }
+    *operationPositions = builder.getArrayAttr(positions);
   }
   DenseSet<uint64_t> seen;
   std::optional<uint64_t> previous;
@@ -1664,12 +1740,15 @@ LogicalResult validateGFIRDebugAgainstPackage(StringRef text, ModuleOp package,
     else if (record && record->getString("k") == "authored_site")
       authoredRecords.push_back(record);
   }
-  auto expectedSources = sources(package, std::nullopt, error);
+  auto provenance = ac::ProvenanceResolver::build(
+      package, {ac::ProvenanceStage::GFIR, {}}, error);
+  if (failed(provenance))
+    return failure();
+  auto expectedSources = sources(*provenance, error);
   if (failed(expectedSources))
     return failure();
   std::map<std::array<int32_t, 3>, uint32_t> authoredReferences;
-  auto expectedAuthored = authoredRows(package, *expectedSources, std::nullopt,
-                                       authoredReferences, error);
+  auto expectedAuthored = authoredRows(*provenance, authoredReferences, error);
   if (failed(expectedAuthored) ||
       expectedAuthored->size() != authoredRecords.size())
     return error() << "GFIR debug authored sites do not match their package";

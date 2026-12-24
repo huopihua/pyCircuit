@@ -129,8 +129,9 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 
 ### 统一 schema（唯一确定，无备选）
 
-顶层对象只允许且必须包含六个字段：`keys`、`kind`、`stage`、`sources`、`records`、
-`version`。`kind` 固定为 `"pycircuit-debug-info"`；`stage` 只允许 `"acir"`、
+顶层对象必须包含六个字段：`keys`、`kind`、`stage`、`sources`、`records`、
+`version`；GFIR 阶段还必须包含 `origin_positions`。`kind` 固定为
+`"pycircuit-debug-info"`；`stage` 只允许 `"acir"`、
 `"gfir"`、`"hwir"`；`sources` 和 `records` 都必须是数组；`keys` 是字段名图例
 （见下）；`version` 是整数 `1`，标识当前代数（见"产物版本号"）。未知顶层字段必须
 拒绝，`version` 缺失或不是 `1` 的文档必须拒绝：读者不得靠"出现了哪些键"去猜格式。每条 record 必须有 `source` 字段，其值按下述阶段规则为整数
@@ -142,7 +143,7 @@ expect/observe、struct/enum），**不是全部 op，也不覆盖所有 StaticE
 
 | 产物 | 顶层字段 | 当前值 |
 | --- | --- | --- |
-| `debug.json` | `version` | `1` |
+| `debug.json` | `version` | `2` |
 | `*.source-map.json` | `version` | `1` |
 
 `version` **必填**：缺失即为版本化之前的旧产物，当前 validator 一律拒绝。
@@ -179,6 +180,11 @@ record 的字段名在文档里重复出现几十次，是体积的主要来源�
 - `sources` 数组不可为空（GFIR/HWIR 闭包至少一个 SourceOwner；ACIR 恒为 1 项）。
 - `sources` 中每项严格为 `{ "package": string, "path": relative POSIX .py path }`；
   必须已按 `(package,path)` 排序且不得重复。非 null 的 `source` 是该数组的下标。
+- GFIR 的 `origin_positions` 是与 `sources` 等长的数组；每个元素是按
+  `operation_id` 严格递增、不得重复的稀疏数组，每项严格为
+  `{ "i": uint32, "ml": canonical FileLineColLoc/FileLineColRange string }`。
+  它记录相应 Source ACIR operation identity 的 authored Python 位置，供显式 carry
+  后的诊断回退使用；ACIR/HWIR 文档禁止该顶层字段。
 
 ### record 定义（合同，唯一）
 
@@ -413,7 +419,7 @@ uint32。segment 不允许额外字段。block argument 必须使用完整路径
   ],
   "sources": [{"package": "pkg.a", "path": "a.py"}],
   "stage": "acir",
-  "version": 1
+  "version": 2
 }
 ```
 
@@ -569,6 +575,10 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`933`）内部�
   `acir_origins`，owner 只按 op 自身属性解析，有显式 site 引用时包含
   `authored_site_ref`）；② 多 SourceOwner 的最终 `authored_site` records；不输出
   `static_expr`，也不从已 strip 的 GFIR 重新推断 StaticExpr provenance。
+- `origin_positions` 从已经验证的各 Source ACIR `operation` records 一次提取，并按
+  `sources` 分组；只记录 owner 与本 source 一致且文件名精确匹配 source path 的 authored
+  `FileLineColLoc`/`FileLineColRange`。它是 identity carry 的紧凑位置索引，不扫描 GFIR
+  反推，也不把位置复制到每个派生 op。
 - GFIR op 的 `mlir_location` 只有在文件名与 `ac.source_units` 中某个 source path
   精确匹配时才允许输出；重新解析临时 `*.body.acir` 得到的 artifact 坐标按无位置
   处理并省略字段，不得泄漏临时目录或把 artifact 行号冒充 Python 位置。
@@ -576,6 +586,9 @@ GFIR 阶段的唯一例外：参数特化（`specializeRoot()`，`933`）内部�
   不保证一致。
 - 最终 GFIR 遍历只负责枚举存活 op、分配 GFIR identity 并序列化 linker 已建立的
   provenance；不得用该遍历重新推断 ACIR 来源。
+- GFIR 发布前仍从 IR 删除 `ac.debug_origins`，位置索引只存在于 sidecar；
+  `--from-gfir --carry-debug-identities` 在验证 sidecar 与 GFIR package 对应后，同时恢复
+  origins 和包级私有 `ac.debug_origin_positions`，GFIR→HWIR lowering 原样复制该包级表。
 
 ### 文件命名与登记
 
@@ -649,6 +662,11 @@ final artifact（`ac.stage = "final"`）必须携带 `ac.source_sites`。缺失�
     - `acir_origins`（可选）：GFIR sidecar 提供、由 lowering 传播的 ACIR identity。
       它让 HWIR op 能直接 join 到 ACIR operation record（而不只是 authored site）；
       没有对应 GFIR 语句的合成 op 不携带该字段；
+      当诊断无法从显式 authored reference、`ac.location`/`location` 或 reportable MLIR
+      location 得到位置时，resolver 才使用该 identity 查询包级
+      `ac.debug_origin_positions`。多个可解析 origins 按 `(source,operation_id)` 选择最小者
+      作为稳定 primary；dangling origin 忽略，全部不可解析则仍为无位置。此回退只用于
+      编译诊断，不改变 source map、生成的 `#line` 或运行时 fault metadata；
     - `location_dict`：op 自身携带的已验 span（authored Python 位置）。观测使用
       `ac.location`，check 使用其注册的 `location`；两者必须是 `verifySourceSpan`
       接受的五字段 span。这是 v1 中**每条可归因 HWIR op 都能拿到的源码位置**；

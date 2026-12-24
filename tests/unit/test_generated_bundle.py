@@ -331,7 +331,7 @@ def test_debug_descriptor_digest_binds_the_published_file(
     tmp_path: Path,
 ) -> None:
     destination = tmp_path / "generated"
-    debug_document = b'{"kind":"pycircuit-debug-info","records":[],"sources":[{"package":"demo","path":"root.py"}],"stage":"hwir","version":1}\n'
+    debug_document = b'{"kind":"pycircuit-debug-info","records":[],"sources":[{"package":"demo","path":"root.py"}],"stage":"hwir","version":2}\n'
     files = {**FILE_BYTES, "debug.json": debug_document}
     roles = {**FILE_ROLES, "debug.json": "debug"}
     receipt = _receipt(files=roles, debug_document=debug_document)

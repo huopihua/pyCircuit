@@ -1,5 +1,6 @@
 #include "Compiler/DebugInfo.h"
 #include "Compiler/ArtifactDigest.h"
+#include "Dialect/ACIR/ProvenanceResolver.h"
 #include "Dialect/ACIR/SourceProvenance.h"
 
 #include "mlir/IR/Builders.h"
@@ -63,7 +64,7 @@ constexpr StringRef kKeyLegend =
 
 // `version` sorts after `stage`, so it stays the last top-level field.
 std::string debugDocument(StringRef fields) {
-  return "{" + kKeyLegend.str() + "," + fields.str() + ",\"version\":1}\n";
+  return "{" + kKeyLegend.str() + "," + fields.str() + ",\"version\":2}\n";
 }
 
 TEST(DebugInfo, GFIROriginsSortByOwnerBeforeOperationIdentity) {
@@ -75,6 +76,199 @@ TEST(DebugInfo, GFIROriginsSortByOwnerBeforeOperationIdentity) {
   llvm::sort(origins, acir::compiler::gfirDebugOriginLess);
   EXPECT_EQ(origins[0], first);
   EXPECT_EQ(origins[1], second);
+}
+
+TEST(DebugInfo, ProvenanceResolverIndexesSourcesSitesAndFallbacksOnce) {
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  Builder builder(&context);
+  auto artifact = FileLineColLoc::get(&context, "final.ac", 1, 1);
+  auto package = ModuleOp::create(artifact);
+  auto source = owner(builder, "source.py");
+  package->setAttr("ac.source_units", builder.getArrayAttr({source}));
+  package->setAttr("ac.source_sites",
+                   authoredSites(builder, source, "ac.control", true));
+
+  auto resolver = acir::ac::ProvenanceResolver::build(
+      package, {acir::ac::ProvenanceStage::HWIR, {}},
+      [&] { return package.emitError(); });
+  ASSERT_TRUE(succeeded(resolver));
+  ASSERT_EQ(resolver->getSources().size(), 1u);
+  ASSERT_EQ(resolver->getSites().size(), 1u);
+  EXPECT_EQ(resolver->getSites().front().source, 0u);
+  EXPECT_EQ(resolver->getSites().front().reference,
+            (std::array<int32_t, 3>{0, 0, 0}));
+  // Control anchors are not identities: one reused predicate can have several
+  // authored occurrences. They remain addressable through their exact table
+  // reference instead of entering the unique declaration-anchor index.
+  EXPECT_EQ(resolver->findAnchored(
+                FlatSymbolRefAttr::get(&context, "Top"), "ac.control",
+                builder.getStringAttr("go")),
+            nullptr);
+
+  OperationState state(artifact, "test.control");
+  state.addAttribute("ac.control_site", builder.getDenseI32ArrayAttr({0, 0, 0}));
+  Operation *operation = Operation::create(state);
+  package.getBody()->push_back(operation);
+  auto site = resolver->controlSite(operation, [&] { return operation->emitError(); });
+  ASSERT_TRUE(succeeded(site));
+  ASSERT_NE(*site, nullptr);
+  auto authored = dyn_cast<FileLineColRange>((*site)->authored.location);
+  ASSERT_TRUE(authored);
+  EXPECT_EQ(authored.getFilename().getValue(), "source.py");
+  EXPECT_EQ(authored.getStartLine(), 7u);
+  EXPECT_EQ(authored.getStartColumn(), 3u);
+  EXPECT_EQ(authored.getEndLine(), 7u);
+  EXPECT_EQ(authored.getEndColumn(), 12u);
+  auto position = resolver->position(
+      operation, acir::ac::ProvenancePositionPolicy::Display);
+  EXPECT_EQ(position.evidence,
+            acir::ac::ProvenancePositionEvidence::AuthoredReference);
+  EXPECT_EQ(position.source, 0u);
+
+  OperationState syntheticState(artifact, "test.synthetic");
+  Operation *synthetic = Operation::create(syntheticState);
+  package.getBody()->push_back(synthetic);
+  auto fallback = resolver->position(
+      synthetic, acir::ac::ProvenancePositionPolicy::Display);
+  EXPECT_EQ(fallback.evidence,
+            acir::ac::ProvenancePositionEvidence::None);
+  EXPECT_FALSE(fallback.location);
+}
+
+TEST(DebugInfo, ProvenanceResolverRejectsDanglingExplicitReference) {
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  Builder builder(&context);
+  auto package = ModuleOp::create(builder.getUnknownLoc());
+  auto source = owner(builder, "source.py");
+  package->setAttr("ac.source_units", builder.getArrayAttr({source}));
+  package->setAttr("ac.source_sites",
+                   authoredSites(builder, source, "ac.control", true));
+  auto resolver = acir::ac::ProvenanceResolver::build(
+      package, {acir::ac::ProvenanceStage::HWIR, {}},
+      [&] { return package.emitError(); });
+  ASSERT_TRUE(succeeded(resolver));
+
+  OperationState state(builder.getUnknownLoc(), "test.control");
+  state.addAttribute("ac.control_site", builder.getDenseI32ArrayAttr({0, 0, 9}));
+  Operation *operation = Operation::create(state);
+  package.getBody()->push_back(operation);
+  EXPECT_TRUE(failed(resolver->controlSite(
+      operation, [&] { return operation->emitError(); })));
+}
+
+TEST(DebugInfo, ProvenanceDisplayFallsBackPastInvalidReferences) {
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  Builder builder(&context);
+  auto artifact = FileLineColLoc::get(&context, "final.ac", 1, 1);
+  auto package = ModuleOp::create(artifact);
+  auto source = owner(builder, "source.py");
+  package->setAttr("ac.source_units", builder.getArrayAttr({source}));
+  package->setAttr("ac.source_sites",
+                   authoredSites(builder, source, "ac.control", true));
+  auto resolver = acir::ac::ProvenanceResolver::build(
+      package, {acir::ac::ProvenanceStage::HWIR, {}},
+      [&] { return package.emitError(); });
+  ASSERT_TRUE(succeeded(resolver));
+
+  OperationState state(FileLineColLoc::get(&context, "fallback.py", 9, 4),
+                       "test.control");
+  state.addAttribute("ac.control_site", builder.getDenseI32ArrayAttr({0, 0, 9}));
+  state.addAttribute(
+      "ac.location",
+      builder.getDictionaryAttr(
+          {builder.getNamedAttr("path", builder.getStringAttr("span.py")),
+           builder.getNamedAttr("line", builder.getI64IntegerAttr(5)),
+           builder.getNamedAttr("column", builder.getI64IntegerAttr(2)),
+           builder.getNamedAttr("end_line", builder.getI64IntegerAttr(5)),
+           builder.getNamedAttr("end_column", builder.getI64IntegerAttr(8))}));
+  Operation *operation = Operation::create(state);
+  package.getBody()->push_back(operation);
+  auto position = resolver->position(
+      operation, acir::ac::ProvenancePositionPolicy::RuntimeFault);
+  ASSERT_EQ(position.evidence,
+            acir::ac::ProvenancePositionEvidence::LocationDictionary);
+  EXPECT_EQ(cast<FileLineColRange>(position.location).getFilename().getValue(),
+            "span.py");
+
+  operation->removeAttr("ac.location");
+  position = resolver->position(
+      operation, acir::ac::ProvenancePositionPolicy::Display);
+  ASSERT_EQ(position.evidence,
+            acir::ac::ProvenancePositionEvidence::MLIRLocation);
+  EXPECT_EQ(cast<FileLineColLoc>(position.location).getFilename().getValue(),
+            "fallback.py");
+  EXPECT_FALSE(position.span);
+}
+
+TEST(DebugInfo, ProvenanceFallsBackToCarriedACIRIdentityPosition) {
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  Builder builder(&context);
+  auto artifact = FileLineColLoc::get(&context, "final.ac", 1, 1);
+  auto package = ModuleOp::create(artifact);
+  auto source = owner(builder, "source.py");
+  package->setAttr("ac.source_units", builder.getArrayAttr({source}));
+  auto authored = FileLineColRange::get(&context, "source.py", 11, 5, 11, 14);
+  auto position = builder.getDictionaryAttr(
+      {builder.getNamedAttr("operation_id", builder.getI64IntegerAttr(7)),
+       builder.getNamedAttr("location", authored)});
+  package->setAttr(acir::ac::detail::debugOriginPositionsAttr,
+                   builder.getArrayAttr({builder.getArrayAttr({position})}));
+
+  OperationState state(
+      FileLineColLoc::get(&context, "final.ac", 9, 2), "ac.bits.binary");
+  state.addAttribute("ac.debug_origins",
+                     builder.getArrayAttr({origin(builder, source, 7)}));
+  Operation *operation = Operation::create(state);
+  package.getBody()->push_back(operation);
+
+  auto resolver = acir::ac::ProvenanceResolver::build(
+      package, {acir::ac::ProvenanceStage::HWIR, {}},
+      [&] { return package.emitError(); });
+  ASSERT_TRUE(succeeded(resolver));
+  auto resolved = resolver->position(
+      operation, acir::ac::ProvenancePositionPolicy::Diagnostic);
+  EXPECT_EQ(resolved.evidence,
+            acir::ac::ProvenancePositionEvidence::ACIRIdentity);
+  auto range = dyn_cast<FileLineColRange>(resolved.location);
+  ASSERT_TRUE(range);
+  EXPECT_EQ(range.getFilename().getValue(), "source.py");
+  EXPECT_EQ(range.getStartLine(), 11u);
+  EXPECT_EQ(range.getStartColumn(), 5u);
+  ASSERT_TRUE(resolved.span);
+  EXPECT_EQ(resolved.source, 0u);
+
+  operation->removeAttr("ac.debug_origins");
+  resolved = resolver->position(
+      operation, acir::ac::ProvenancePositionPolicy::Diagnostic);
+  EXPECT_EQ(resolved.evidence, acir::ac::ProvenancePositionEvidence::None);
+}
+
+TEST(DebugInfo, ProvenanceGFIREffectKindSelectsAuthoredOperation) {
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  Builder builder(&context);
+  auto package = ModuleOp::create(builder.getUnknownLoc());
+  auto source = owner(builder, "source.py");
+  package->setAttr("ac.source_units", builder.getArrayAttr({source}));
+  package->setAttr("ac.source_sites",
+                   authoredSites(builder, source, "ac.observe"));
+  auto resolver = acir::ac::ProvenanceResolver::build(
+      package, {acir::ac::ProvenanceStage::GFIR, {}},
+      [&] { return package.emitError(); });
+  ASSERT_TRUE(succeeded(resolver));
+
+  OperationState state(builder.getUnknownLoc(), "gfir.effect");
+  state.addAttribute("kind", builder.getStringAttr("observe"));
+  state.addAttribute("source_site", builder.getDenseI32ArrayAttr({0, 0, 0}));
+  Operation *effect = Operation::create(state);
+  package.getBody()->push_back(effect);
+  auto position = resolver->position(
+      effect, acir::ac::ProvenancePositionPolicy::Display);
+  EXPECT_EQ(position.site, &resolver->getSites().front());
 }
 
 TEST(DebugInfo, GFIRCollectorAssignsContinuousIdentityDuringFinalWalk) {
